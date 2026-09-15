@@ -36,9 +36,13 @@ impl Identified for DirectV2Convo {
     }
 }
 
+impl DirectV2Convo {
+    pub(crate) const TYPE_NAME: &'static str = "DirectV2";
+}
+
 impl Typed for DirectV2Convo {
     fn type_name(&self) -> &'static str {
-        "DirectV2"
+        Self::TYPE_NAME
     }
 }
 

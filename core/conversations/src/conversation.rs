@@ -181,6 +181,7 @@ pub(crate) trait Identified {
 }
 
 pub(crate) trait Typed {
+    /// Never changes once released. Stored conversations name their type with it.
     fn type_name(&self) -> &'static str;
 }
 
