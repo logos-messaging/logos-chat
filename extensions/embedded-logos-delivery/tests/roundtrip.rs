@@ -36,7 +36,7 @@ fn two_embedded_nodes_exchange_a_message() {
 
 #[test]
 #[ignore = "needs network access and a linked liblogosdelivery"]
-fn a_payload_keeps_one_id_from_its_report_to_a_fetch() {
+fn a_payload_keeps_one_id_from_its_publish_to_a_fetch() {
     let mut receiver = EmbeddedLogosDelivery::start(P2pConfig::default()).expect("receiver");
     let mut sender = EmbeddedLogosDelivery::start(P2pConfig::default()).expect("sender");
     // An address of this run alone, so no other payload arrives on it.
@@ -49,11 +49,10 @@ fn a_payload_keeps_one_id_from_its_report_to_a_fetch() {
     receiver.subscribe(&address).expect("subscribe");
     sender.subscribe(&address).expect("subscribe");
     let inbound = receiver.inbound();
-    let reports = sender.delivery_reports();
     // Let the mesh form on the public network.
     std::thread::sleep(Duration::from_secs(20));
 
-    let mut receipts = Vec::new();
+    let mut published_ids = Vec::new();
     let received = (0..5)
         .find_map(|_| {
             let published = sender
@@ -62,10 +61,10 @@ fn a_payload_keeps_one_id_from_its_report_to_a_fetch() {
                     data: b"fetch me".to_vec(),
                 })
                 .expect("publish");
-            let PublishedId::Pending(receipt) = published else {
-                panic!("no receipt from publish");
+            let PublishedId::Known(id) = published else {
+                panic!("no id from publish");
             };
-            receipts.push(receipt);
+            published_ids.push(id);
             inbound.recv_timeout(Duration::from_secs(10)).ok()
         })
         .expect("no message received");
@@ -76,18 +75,9 @@ fn a_payload_keeps_one_id_from_its_report_to_a_fetch() {
         .delivery_msg_id;
     assert_eq!(id.as_bytes().len(), 32, "the id is the hash's bytes");
 
-    // Every attempt is reported under its receipt; the one that arrived, with its id.
-    let report = std::iter::from_fn(|| reports.recv_timeout(Duration::from_secs(10)).ok())
-        .find(|report| {
-            report
-                .delivery_info
-                .as_ref()
-                .is_some_and(|info| info.delivery_msg_id == id)
-        })
-        .expect("a report of the received payload");
     assert!(
-        receipts.contains(&report.receipt),
-        "the report names a receipt publish returned"
+        published_ids.contains(&id),
+        "the payload arrives under an id publish returned"
     );
 
     // The store keeps the payload once relay hands it over, so ask again until it answers.
