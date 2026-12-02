@@ -1,6 +1,7 @@
 # logos-chat
 
 [![CI](https://github.com/logos-messaging/logos-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/logos-messaging/logos-chat/actions/workflows/ci.yml)
+[![Cargo Deny](https://github.com/logos-messaging/logos-chat/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/logos-messaging/logos-chat/actions/workflows/cargo-deny.yml)
 ![ProjectStatus]( https://img.shields.io/badge/Project_Status-Preview-orange)
 
 λChat is an authenticated communication protocol for chat-like use-cases - with a focus on privacy and censorship-resistance.
