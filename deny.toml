@@ -25,6 +25,7 @@ ignore = [
     "RUSTSEC-2026-0441", # pin-utils, unmaintained; wasm-only, via wasmtimer under alloy
     "RUSTSEC-2026-0173", # proc-macro-error2, unmaintained
     "RUSTSEC-2026-0387", # crypto-bigint 0.5 via alloy (GroupV2 + de-mls); patched 0.7 needs alloy on k256 0.14.
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3: the AVX-512 backend needs nightly, and this library builds on stable
 ]
 
 [licenses]

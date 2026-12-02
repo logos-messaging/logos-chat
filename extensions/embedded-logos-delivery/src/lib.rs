@@ -15,10 +15,8 @@
 //!
 //! ## Delivery message ids
 //!
-//! A payload's [`DeliveryMsgId`] is the bytes of the node's message hash. The node
-//! reports a sent payload's hash in an event, not from `publish`, so `publish` returns the
-//! node's request id as its receipt, and the hash follows under it through
-//! [`Transport::delivery_reports`](logos_generic_chat::Transport::delivery_reports).
+//! A payload's [`DeliveryMsgId`] is the bytes of the node's message hash, which `publish`
+//! returns, so this transport sends no delivery reports.
 //! [`DeliveryService::fetch_messages`] asks a connected store peer for payloads by hash.
 //!
 //! The synchronous methods must not be called from inside a tokio runtime.
@@ -27,9 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use libchat::{
-    AddressedEnvelope, DeliveryInfo, DeliveryMsgId, DeliveryService, PublishReceipt, PublishedId,
-};
+use libchat::{AddressedEnvelope, DeliveryInfo, DeliveryMsgId, DeliveryService, PublishedId};
 use logos_delivery::blocking::BlockingDeliveryNode;
 use logos_delivery::{DeliveryConfig, DeliveryEvent, STORE_CODEC, StoreQuery};
 use logos_generic_chat::{DeliveryReport, InboundPayload};
@@ -143,13 +139,12 @@ impl EmbeddedLogosDelivery {
             runtime.handle().clone(),
         )?;
         let (inbound_tx, inbound) = bounded(QUEUE_CAPACITY);
-        let (reports_tx, reports) = bounded(QUEUE_CAPACITY);
+        // `publish` returns each payload's id, so nothing is reported later: the channel closes.
+        let (_, reports) = bounded(0);
         let (fetches, fetches_rx) = bounded::<Fetch>(QUEUE_CAPACITY);
         let events = inner.events();
         let routed = inbound_tx.clone();
-        spawn("delivery-events", move || {
-            route_events(events, &routed, &reports_tx)
-        })?;
+        spawn("delivery-events", move || route_events(events, &routed))?;
         let shared = Arc::new(Shared {
             inner,
             fetches,
@@ -207,9 +202,11 @@ impl DeliveryService for EmbeddedLogosDelivery {
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, DeliveryError> {
         let topic = content_topic_for(&envelope.delivery_address);
         debug!(topic = &topic, "Publish");
-        // The node reports the message hash only in a later event, under the request id.
-        let request_id = self.shared.inner.publish(&topic, &envelope.data)?;
-        Ok(PublishedId::Pending(receipt(request_id.0)))
+        let message_hash = self.shared.inner.publish(&topic, &envelope.data)?;
+        Ok(match delivery_info(&message_hash.0) {
+            Some(info) => PublishedId::Known(info.delivery_msg_id),
+            None => PublishedId::Unknown,
+        })
     }
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), DeliveryError> {
@@ -304,13 +301,9 @@ impl Fetch {
     }
 }
 
-/// Hands each chat message the node receives to `inbound`, with its hash, and what the node
-/// reports of each publish to `reports`, under its request id. Returns once the events end.
-fn route_events(
-    events: Receiver<DeliveryEvent>,
-    inbound: &Sender<InboundPayload>,
-    reports: &Sender<DeliveryReport>,
-) {
+/// Hands each chat message the node receives to `inbound`, with its hash. Returns once the
+/// events end.
+fn route_events(events: Receiver<DeliveryEvent>, inbound: &Sender<InboundPayload>) {
     for event in events {
         match event {
             DeliveryEvent::MessageReceived {
@@ -324,36 +317,11 @@ fn route_events(
                 };
                 offer(inbound, payload, "inbound");
             }
-            DeliveryEvent::MessageQueued {
-                request_id,
-                message_hash,
-            }
-            | DeliveryEvent::MessageSent {
-                request_id,
-                message_hash,
-            }
-            | DeliveryEvent::MessagePropagated {
-                request_id,
-                message_hash,
-            } => {
-                if let Some(delivery_info) = delivery_info(&message_hash) {
-                    let report = DeliveryReport {
-                        receipt: receipt(request_id),
-                        delivery_info: Some(delivery_info),
-                    };
-                    offer(reports, report, "report");
-                }
-            }
             DeliveryEvent::MessageError {
-                request_id, error, ..
-            } => {
-                warn!(%request_id, %error, "the node failed a send");
-                let report = DeliveryReport {
-                    receipt: receipt(request_id),
-                    delivery_info: None,
-                };
-                offer(reports, report, "report");
-            }
+                message_hash,
+                error,
+                ..
+            } => warn!(%message_hash, %error, "the node failed a send"),
             _ => {}
         }
     }
@@ -370,11 +338,6 @@ fn delivery_info(message_hash: &str) -> Option<DeliveryInfo> {
     bytes.map(|bytes| DeliveryInfo {
         delivery_msg_id: DeliveryMsgId::from(bytes),
     })
-}
-
-/// The receipt of the publish the node names by `request_id`.
-fn receipt(request_id: String) -> PublishReceipt {
-    PublishReceipt::from(request_id.into_bytes())
 }
 
 /// Queues `item` without blocking, so the node's events keep flowing: a full queue drops it.
