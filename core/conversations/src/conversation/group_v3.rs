@@ -90,7 +90,7 @@ const RECOVERY: PayloadTag = PayloadTag(1);
 
 /// Derived from the convo id alone: a forked member holds no epoch secrets.
 fn recovery_convo_id(convo_id: &str) -> String {
-    blake2b_hex::<hash_size::ConvoId>(&["recovery_convo_id|", convo_id])
+    blake2b_hex::<hash_size::RecoveryConvoId>(&["recovery_convo_id|", convo_id])
 }
 
 fn create_sds_channel<S: ExternalServices>(
