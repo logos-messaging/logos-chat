@@ -676,7 +676,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
 
     fn register_convo(&mut self, convo: ConvoTypeOwned<S>) -> Result<(), ChatError> {
         let convo_id = convo.id().to_string();
-        if self.cached_convos.contains_key(&convo_id) {
+        if self.is_id_taken(&convo_id) {
             return Err(ChatError::generic("Convo already exists. Cannot save"));
         }
         self.register_additional_ids(&convo_id, convo.additional_convo_ids())?;
@@ -690,10 +690,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo_id: &str,
         additional: Vec<(ConversationId, PayloadTag)>,
     ) -> Result<(), ChatError> {
-        if additional
-            .iter()
-            .any(|(id, _)| self.additional_convo_ids.contains_key(id))
-        {
+        if additional.iter().any(|(id, _)| self.is_id_taken(id)) {
             return Err(ChatError::generic(
                 "Additional convo id already taken. Cannot save",
             ));
@@ -703,6 +700,11 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 .insert(id, (convo_id.to_string(), tag));
         }
         Ok(())
+    }
+
+    /// Convo ids and additional convo ids share one id space.
+    fn is_id_taken(&self, id: &str) -> bool {
+        self.cached_convos.contains_key(id) || self.additional_convo_ids.contains_key(id)
     }
 
     /// Rebuilds a conversation from storage — the one site that branches on
