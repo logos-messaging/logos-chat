@@ -40,6 +40,7 @@ use sds::{Channel, Config, StartPoint};
 use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
+use crate::AddressedEnvelope;
 use crate::conversation::mls_groups::{HasMlsConvo, create_group, group_join_config};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::mls_utils::EpochFingerprint;
