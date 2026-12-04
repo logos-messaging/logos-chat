@@ -3744,7 +3744,7 @@ dependencies = [
 [[package]]
 name = "logos-delivery"
 version = "0.1.0"
-source = "git+https://github.com/logos-messaging/logos-delivery-rust-bindings?rev=ef3dc5548e58004282e5ea25fa4690ecc7e8eb10#ef3dc5548e58004282e5ea25fa4690ecc7e8eb10"
+source = "git+https://github.com/logos-messaging/logos-delivery-rust-bindings?rev=v0.7.0#ef3dc5548e58004282e5ea25fa4690ecc7e8eb10"
 dependencies = [
  "base64",
  "ciborium",
