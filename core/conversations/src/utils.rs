@@ -4,7 +4,7 @@ use blake2::{Blake2b, Digest};
 /// Track hash sizes in use across the crate.
 pub mod hash_size {
     use blake2::digest::{
-        consts::{U4, U6, U7, U8, U32, U64},
+        consts::{U4, U6, U7, U8, U16, U32, U64},
         generic_array::ArrayLength,
         typenum::{IsLessOrEqual, NonZero},
     };
@@ -30,6 +30,8 @@ pub mod hash_size {
     hash_sizes! {
         /// Conversation ID hash length
         ConvoId  => U6,
+        /// Recovery convo id length: a GroupV3 convo id's, so the two look alike
+        RecoveryConvoId => U16,
         /// Delivery Address length
         DeliveryAddr => U4,
         EpochFingerprint => U7,
