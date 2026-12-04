@@ -11,7 +11,7 @@ use crate::{
     IdentityProvider as _, Observation,
 };
 
-use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet};
+use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
 use super::{GroupV3Convo, debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,6 +81,13 @@ impl SdsChannel {
     ) -> Result<SdsOutput, ChatError> {
         let record = message.try_into_record()?;
         let mut output = SdsOutput::default();
+        // SDS keeps the first record under an id, so a forged one would cause a real message to be dropped.
+        if let Some(content) = &record.content
+            && message_id_for(content) != record.header.message_id
+        {
+            warn!(convo = %self.convo_id, "dropping a record whose content does not match its id");
+            return Ok(output);
+        }
         // A sync carries no message, so it has no steps to report.
         let message_id = record
             .content
