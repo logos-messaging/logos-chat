@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use integration_tests_core::TestHarness;
+use libchat::DeliveryService as _;
+use libchat::test_support::group_v3_wire;
 use tracing::info;
 
 #[test]
@@ -108,6 +110,32 @@ fn groupv3_resend_heals_a_lost_message() {
         .map(|message| message.contents.as_slice())
         .collect();
     assert_eq!(contents, [b"m1", b"m2"]);
+}
+
+#[test]
+fn groupv3_junk_under_a_real_message_id_does_not_replace_the_message() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send");
+    let (sent, _) = wire.poll().expect("saro's message");
+
+    // Raya gets the junk first.
+    harness.raya().drop_pending_payloads();
+    let junk = group_v3_wire::with_junk_content(&sent, &convo_id).expect("an sds message");
+    wire.publish(junk).expect("publish junk");
+
+    // Saro resends after 60 s, unless Raya acknowledged the junk.
+    harness.process(Duration::from_secs(61));
+    harness.process_until_label("raya gets the message", |h| {
+        h.raya().check(&convo_id, b"hi")
+    });
 }
 
 /// Saro creates a group with Raya and settles until Raya has joined.
