@@ -69,6 +69,14 @@ pub fn is_commit(data: &[u8]) -> bool {
         .is_some_and(|m| m.content_type() == ContentType::Commit)
 }
 
+/// The message in `data` with junk for content, still under its message id, as anyone who saw it
+/// could send.
+pub fn with_junk_content(data: &[u8], convo_id: &str) -> Option<AddressedEnvelope> {
+    let mut record = message(data)?.try_into_record().ok()?;
+    record.content = Some(b"junk".to_vec());
+    Some(EncryptedSdsMessage::from_record(record).into_envelope(convo_id.to_string()))
+}
+
 /// An unsigned re-add request naming `signer`, sealed to the key in the beacon
 /// frame `beacon_data`, as a forger who saw that beacon could send.
 pub fn unsigned_readd(
