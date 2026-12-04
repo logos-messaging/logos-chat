@@ -192,12 +192,19 @@ fn names_in(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<String>, Key
     Ok(names)
 }
 
-/// Write `bytes` to `path`, creating the directory it sits in.
+/// Write `bytes` to a new file at `path`, readable by its owner only, creating the directory it sits in.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KeyVaultError> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    Ok(fs::write(path, bytes)?)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)?;
+    Ok(())
 }
 
 /// The seed `path` holds, or `None` if there is no file there yet.
