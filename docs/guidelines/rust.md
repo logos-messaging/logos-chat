@@ -127,20 +127,22 @@
 
 ## Lints
 
-`[workspace.lints]` in the root `Cargo.toml` applies to every member. Today it
-denies `unsafe_code`, `dbg_macro`, `todo` and `unimplemented`. `clippy.toml`
-lets tests unwrap and expect.
+Check the target revision's root and member manifests, crate attributes and
+`clippy.toml` for the enforced lints. Workspace lint definitions apply only to
+members that opt in with `[lints] workspace = true`.
 
-Next, in one PR per crate, starting with `core/conversations`:
+Planned rollout:
 
-1. `unwrap_used` and `expect_used`
-2. `cast_possible_truncation` and `as_conversions`
-3. `allow_attributes_without_reason`
+1. Establish workspace denies for `unsafe_code`, `dbg_macro`, `todo` and
+   `unimplemented`, with member opt-ins and test unwrap/expect configuration.
+2. Fix and enable `unwrap_used` / `expect_used`, then
+   `cast_possible_truncation` / `as_conversions`, then
+   `allow_attributes_without_reason`, one crate at a time.
 
-Each PR fixes that crate's sites, then adds `#![deny(clippy::…)]` to the
-crate root. Cargo doesn't allow mixing `workspace = true` with per-crate
-entries in `[lints]`. Once every crate has the lint, it moves to the
-workspace table and the attributes go.
+For a per-crate rollout, use crate attributes while inheriting workspace lints;
+Cargo does not allow mixing `workspace = true` with per-crate entries in
+`[lints]`. Move a lint to the workspace table once every member is ready.
+Do not assume this rollout is enforced until its configuration has landed.
 
 ## Dependencies
 

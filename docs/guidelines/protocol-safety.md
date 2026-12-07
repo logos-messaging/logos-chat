@@ -19,7 +19,10 @@ attacker can do with it.
   trigger.** That covers trial verification, HPKE opens and caches. Eviction
   must only push out the sender's own entries: forged far-future epochs once
   pinned a shared bucket.
-- **Inbound traffic never drives retries or timers.** Each timer has one owner.
+- **Inbound traffic must not cause unbounded retries or postpone progress
+  indefinitely.** Validated protocol transitions may schedule timers. Each timer
+  has one owner, and duplicate or rejected traffic must not reset its deadline
+  or amplify work without a documented bound.
 
 ## Authentication decides
 
@@ -50,8 +53,10 @@ attacker can do with it.
 - **A failure leaves the old state intact.** Don't drop the held group until
   the replacement from the Welcome is installed.
 - **Record "done" only after success.**
-- **Don't return `Err` after a side effect already happened.** Report what was
-  done instead, for example the count sent.
+- **Make partial success explicit.** If an operation fails after publishing or
+  changing durable state, its result and documented recovery path must account
+  for what already happened. Use an appropriate partial result or error carrying
+  progress; do not hide the failure or invite unsafe retries.
 - **A secondary feature never fails the primary operation.** A beacon failure
   once skipped the Welcomes and lost the join. Log it, mark it pending and
   retry.

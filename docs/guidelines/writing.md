@@ -10,8 +10,8 @@ person explaining the code to a colleague.
 - **Doc comments state the contract and its caveats**: what is authenticated,
   what is only a hint, and what is not implemented yet. Don't narrate the
   implementation.
-- **Describe the intended contract, not a temporary state that contradicts
-  it.** If the current state is a temporary detour, say so in one line.
+- **Describe the implemented contract and its limitations.** Label planned
+  behavior as planned and link its design; do not promise it as current behavior.
 - **No section banners** (`// ── Identity ────`).
 - **No design history in source.** Alternatives considered and earlier
   attempts go in `docs/`.

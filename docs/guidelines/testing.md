@@ -9,7 +9,10 @@
   while a member was repaired twice.
 - **A test named "every X" covers every variant.** One `every_outcome_*` test
   once covered 7 of 8.
-- **Every documented guarantee has a test, or the claim goes.**
+- **Back behavioral guarantees with tests.** For properties tests alone cannot
+  establish, such as cryptographic security or architectural constraints, cite
+  the spec, analysis or enforcement mechanism and state its limits. Narrow claims
+  that the available evidence does not support.
 - **Pin wire and signed encodings** before a refactor that could change them.
 - **A test's name says what it asserts.** Delete tests that only exercise std.
 - **Don't add unit tests for trivial code.** Fold the check into an existing
@@ -41,3 +44,7 @@ cargo clippy -p libchat --all-targets --features test-support -- -D warnings
 ```
 
 Run the second command whenever you touch `test-support`.
+
+For documentation-only changes, check claims, links and diff whitespace; Rust
+builds and tests are needed only when the change affects executable behavior or
+build configuration. Report which checks ran and why others were not applicable.

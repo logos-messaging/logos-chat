@@ -6,10 +6,18 @@ against those rules.
 
 ## Pass 1: read the change
 
-1. Get the diff (`gh pr diff N`, `git diff main...HEAD`, or `git diff`).
-2. For each touched file, read the surrounding code and the doc comments, not
-   only the hunk.
-3. For protocol paths, open the spec the code implements: the LIP or the
+1. Identify the target and record its revision. For a PR, get the head SHA and
+   base branch (`gh pr view N --json headRefOid,baseRefName`), then its diff
+   (`gh pr diff N`). For a branch, compare against its intended base, not an
+   assumed `main`.
+2. For a working-tree review, inspect `git status --short`, `git diff` and
+   `git diff --cached`. Include relevant untracked source files after checking
+   their paths; never read secrets or blindly dump all untracked files.
+3. Read surrounding code and doc comments from the target revision. Check
+   `git rev-parse HEAD` and local changes before using the checkout as evidence.
+   If it differs, use revision-specific reads or an isolated checkout. Do not
+   overwrite local work to obtain the review target.
+4. For protocol paths, open the spec the code implements: the LIP or the
    RFC/draft section in `docs/guidelines/mls-and-specs.md`.
 
 ## Pass 2: hunt
@@ -57,4 +65,7 @@ Rank the findings by severity, then present this table:
 - Add a Confirmed/Plausible marker after the issue.
 - For a general pass, list `Pebble` and above only.
 
-Output the table. Posting comments is left to the person who asked.
+Output the table and identify the reviewed revision or working-tree scope.
+List checks run, failures and checks not run with reasons. State any limits on
+verification, including an unavailable independent pass. Posting comments is
+left to the person who asked.
