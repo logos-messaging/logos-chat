@@ -1,10 +1,11 @@
+use crate::conversation::mls_storage::MlsAdapter;
+use crate::kv::ScopedKvStore;
 use openmls::group::StagedCommit;
-use openmls_traits::OpenMlsProvider as _;
 use tracing::{info, warn};
 
 use crate::conversation::mls_groups::HasMlsConvo as _;
 use crate::conversation::mls_utils::EpochFingerprint;
-use crate::service_context::ServiceContext;
+use crate::service_context::{ConvoContext, ServiceContext};
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
 use super::{GroupV3Convo, readd, trace};
@@ -36,11 +37,8 @@ impl GroupV3Convo {
     }
 
     /// Discards the pending commit, so one that never went out does not wedge the group.
-    pub(super) fn discard_pending_commit<S: ExternalServices>(&mut self, cx: &ServiceContext<S>) {
-        if let Err(e) = self
-            .mls_group
-            .clear_pending_commit(cx.mls_provider.storage())
-        {
+    pub(super) fn discard_pending_commit(&mut self, kv: ScopedKvStore<'_>) {
+        if let Err(e) = self.mls_group.clear_pending_commit(&MlsAdapter::Convo(kv)) {
             warn!(convo = %self.convo_id, error = %e, "failed to clear pending commit");
         }
     }
@@ -60,7 +58,7 @@ impl GroupV3Convo {
     /// Call after there is confidence that all group members will apply the same commit.
     pub(super) fn finalize_deferred_commit<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         fingerprint: &EpochFingerprint,
     ) -> Result<ConvoOutcome, ChatError> {
         let deferred = self
@@ -84,7 +82,9 @@ impl GroupV3Convo {
                     .pending_commit()
                     .map(|commit| readd::readded_signers(&self.mls_group, commit))
                     .unwrap_or_default();
-                self.mls_group.merge_pending_commit(&cx.mls_provider)?;
+                self.mls_group
+                    .merge_pending_commit(&cx.mls())
+                    .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 payloads
             }
@@ -94,7 +94,7 @@ impl GroupV3Convo {
                 }
                 let readded = readd::readded_signers(&self.mls_group, &commit);
                 self.mls_group
-                    .merge_staged_commit(&cx.mls_provider, commit)
+                    .merge_staged_commit(&cx.mls(), commit)
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 vec![]
@@ -111,7 +111,7 @@ impl GroupV3Convo {
         );
 
         self.drop_expired_deferred_commits();
-        self.enter_epoch(cx);
+        self.enter_epoch(cx.services);
         info!(
             convo = %self.convo_id,
             epoch = starting_epoch,
@@ -121,7 +121,7 @@ impl GroupV3Convo {
         );
 
         for env in payloads {
-            Self::publish_envelope(cx, env)?;
+            Self::publish_envelope(cx.services, env)?;
         }
 
         Ok(ConvoOutcome {

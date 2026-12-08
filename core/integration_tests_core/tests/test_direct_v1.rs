@@ -77,6 +77,41 @@ fn replayed_invite_is_rejected() {
     harness.process_until(|h| h.raya().check(&convo_id, MSG));
 }
 
+/// Raya restarts, and her store catch-up hands her the invite again. Her new core lists the
+/// conversation only by its record, and the copy is rejected without touching what she stores.
+#[test]
+fn an_invite_replayed_after_a_restart_is_rejected() {
+    const RAYA: usize = 1;
+    const MSG: &[u8] = b"before the restart";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+
+    let (invite, info) = harness.raya().ds().poll().expect("invite for raya");
+    harness
+        .raya()
+        .handle_payload(&invite, Some(&info))
+        .expect("raya joins");
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+    harness.restart(RAYA);
+
+    let stored = harness.raya().stored("GroupV1", &convo_id);
+    harness
+        .raya()
+        .handle_payload(&invite, Some(&info))
+        .expect_err("the copy is rejected");
+    assert_eq!(harness.raya().stored("GroupV1", &convo_id), stored);
+}
+
 #[test]
 fn invite_for_another_installation_is_rejected() {
     let mut harness = TestHarness::<3>::new(|_, _| {});

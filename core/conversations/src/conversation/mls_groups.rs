@@ -1,6 +1,6 @@
 use openmls::{
     extensions::{Extension, Extensions, UnknownExtension},
-    group::{MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
+    group::{GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
     prelude::SenderRatchetConfiguration,
 };
 
@@ -13,7 +13,7 @@ use crate::{
         },
     },
     errors::TypeConversionError,
-    service_context::ServiceContext,
+    service_context::ConvoContext,
 };
 
 pub trait HasMlsConvo {
@@ -98,16 +98,19 @@ pub fn sender_ratchet_config() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(OUT_OF_ORDER_TOLERANCE, default.maximum_forward_distance())
 }
 
+/// Creates the MLS group `group_id` names, its state in `cx.kv`.
 pub fn create_group<S: ExternalServices>(
-    cx: &mut ServiceContext<S>,
+    cx: &mut ConvoContext<'_, S>,
+    group_id: GroupId,
     name: &str,
     desc: &str,
 ) -> Result<MlsGroup, ChatError> {
-    MlsGroup::new(
-        &cx.mls_provider,
-        &cx.mls_identity,
+    MlsGroup::new_with_group_id(
+        &cx.mls(),
+        &cx.services.mls_identity,
         &group_create_config(name, desc),
-        cx.mls_identity.get_credential(),
+        group_id,
+        cx.services.mls_identity.get_credential(),
     )
     .map_err(|e| ChatError::GroupCreate(e.to_string()))
 }

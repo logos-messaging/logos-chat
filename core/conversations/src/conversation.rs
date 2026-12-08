@@ -11,7 +11,7 @@ mod mls_utils;
 pub use crate::errors::ChatError;
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::outcomes::ConvoOutcome;
-use crate::service_context::{ExternalServices, ServiceContext};
+use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::types::{ConvoMetadata, DebugData, DeliveryInfo};
 use crate::utils::{blake2b_hex, hash_size};
 pub use direct::convo_types::*;
@@ -43,13 +43,16 @@ pub(crate) fn frame_id(encoded: &[u8]) -> FrameId {
 }
 
 /// Behaviour shared by every conversation kind.
+///
+/// An operation takes a [`ConvoContext`]: the services, and the `kv` this conversation's state
+/// lives in, bound to its scope for that call alone.
 pub(crate) trait Convo<S: ExternalServices>:
     Identified + Typed + Debuggable + ConvoBase + Send
 {
     /// Encrypt and publish `content`, returning the id assigned to it.
     fn send_content(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         content: &[u8],
     ) -> Result<MessageId, ChatError>;
 
@@ -60,14 +63,14 @@ pub(crate) trait Convo<S: ExternalServices>:
     /// only on decryption or frame-parsing failure.
     fn handle_payload(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         enc: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError>;
 
     /// Advances any time-driven protocol work (de-mls consensus deadlines) and
     /// reports what it observed, mirroring [`Self::handle_frame`].
-    fn wakeup(&mut self, service_ctx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError>;
+    fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError>;
 
     /// Takes the id the delivery service learned, after `publish` returned, for the payload
     /// that carried `message_id`.
@@ -88,7 +91,7 @@ pub(crate) trait Convo<S: ExternalServices>:
     /// Handles a payload sent under one of [`Self::additional_convo_ids`].
     fn handle_additional_payload(
         &mut self,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut ConvoContext<'_, S>,
         _tag: PayloadTag,
         _payload: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
@@ -101,7 +104,7 @@ pub(crate) trait Convo<S: ExternalServices>:
 
 /// Base functionality for every conversation kind.
 ///
-/// Separate from [`Convo`] because these take no [`ServiceContext`]: a type
+/// Separate from [`Convo`] because these take no [`ConvoContext`]: a type
 /// implements `Convo<S>` for every `S`, so reaching them through it needs a
 /// turbofish.
 pub(crate) trait ConvoBase {
@@ -134,7 +137,7 @@ pub(crate) trait ConvoBase {
 pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + Send {
     fn add_signer(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         signer: &[SignerKey],
     ) -> Result<(), ChatError>;
 
@@ -142,14 +145,14 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     /// exactly as [`Self::add_signer`] does.
     fn remove_signer(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         signer: &[SignerRef],
     ) -> Result<(), ChatError>;
 
     /// Ask to be re-added after a fork. `next_answerer` asks the next member.
     fn request_readd(
         &mut self,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut ConvoContext<'_, S>,
         _next_answerer: bool,
     ) -> Result<usize, ChatError> {
         Err(ChatError::UnsupportedFunction(
@@ -162,7 +165,7 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     #[cfg(feature = "test-support")]
     fn force_readd(
         &mut self,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut ConvoContext<'_, S>,
         _signer: SignerRef,
     ) -> Result<(), ChatError> {
         Err(ChatError::UnsupportedFunction(
