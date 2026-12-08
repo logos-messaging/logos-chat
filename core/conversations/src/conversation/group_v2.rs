@@ -25,8 +25,12 @@ use de_mls::{
 use hashgraph_like_consensus::signing::EthereumConsensusSigner;
 use openmls::extensions::{Extension, Extensions, UnknownExtension};
 use openmls::group::MlsGroupCreateConfig;
-use openmls::prelude::tls_codec::Deserialize as _;
-use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion};
+use openmls::prelude::tls_codec::{Deserialize as _, DeserializeBytes as _};
+use openmls::prelude::{
+    KeyPackageBundle, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider as _,
+    ProtocolVersion,
+};
+use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,8 +39,12 @@ use tracing::field::{Empty, display};
 use tracing::{Span, info, instrument};
 
 use crate::IdentityProvider;
+use crate::conversation::mls_storage::KeyPackages;
 use crate::conversation::mls_trace::record::{ConvoId, Short};
-use crate::conversation::{ConversationIdRef, ExternalServices, MessageId, ServiceContext};
+use crate::conversation::{
+    ConversationIdRef, ConvoContext, ExternalServices, MessageId, ServiceContext,
+};
+use crate::inbox_v2::MlsEphemeralPqProvider;
 use crate::{
     ConvoOutcome, DeliveryInfo, DeliveryService, Observation, RegistrationService,
     conversation::{ChatError, Convo, ConvoBase, Debuggable, GroupConvo, Identified, Typed},
@@ -85,6 +93,8 @@ fn make_consensus() -> DefaultConsensusPlugin {
 
 pub struct GroupV2Convo {
     convo_id: String,
+    /// This conversation's MLS state, which stays in memory.
+    provider: MlsEphemeralPqProvider,
     conversation: Conversation<DefaultConsensusPlugin, InMemoryPeerScoreStorage, Clock>,
     /// Map of invited members: signature key to credential.
     pending_invites: HashMap<Vec<u8>, Vec<u8>>,
@@ -149,7 +159,7 @@ fn fetch_key_packages<S: ExternalServices>(
                 .map_err(ChatError::generic)?
                 .ok_or_else(|| ChatError::generic("No key package"))?;
             let validated = KeyPackageIn::tls_deserialize(&mut key_package.as_slice())?
-                .validate(service_ctx.mls_provider.crypto(), ProtocolVersion::Mls10)?;
+                .validate(&service_ctx.crypto, ProtocolVersion::Mls10)?;
             // RUSTSEC-2026-0331: a short init_key panics libcrux-kem once openmls
             // encrypts the Welcome to it. Delete when libcrux-kem >= 0.0.10.
             super::mls_utils::check_hpke_public_key(validated.hpke_init_key().as_slice())?;
@@ -200,9 +210,10 @@ impl GroupV2Convo {
         let invites = fetch_key_packages(service_ctx, signers)?;
         let initial_members: Vec<&[u8]> =
             invites.iter().map(|m| m.key_package.as_slice()).collect();
+        let provider = MlsEphemeralPqProvider::new().map_err(ChatError::generic)?;
         let conversation = Conversation::create(
             &convo_id,
-            &service_ctx.mls_provider,
+            &provider,
             service_ctx.mls_identity.get_credential(),
             &group_config,
             &service_ctx.mls_identity,
@@ -220,6 +231,7 @@ impl GroupV2Convo {
 
         let mut convo = GroupV2Convo {
             convo_id,
+            provider,
             conversation,
             pending_invites,
             member_directory: HashMap::new(),
@@ -241,10 +253,13 @@ impl GroupV2Convo {
     #[instrument(name = "groupv2.new_from_welcome", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
         service_ctx: &mut ServiceContext<S>,
+        key_packages: KeyPackages<'_>,
         welcome: &MemberWelcome,
     ) -> Result<Self, ChatError> {
+        let provider = MlsEphemeralPqProvider::new().map_err(ChatError::generic)?;
+        Self::copy_key_package(&provider, key_packages, &welcome.welcome_bytes)?;
         let Some(conv) = Conversation::join(
-            &service_ctx.mls_provider,
+            &provider,
             &service_ctx.mls_identity,
             &welcome.welcome_bytes,
             &welcome.conversation_sync_bytes,
@@ -260,6 +275,7 @@ impl GroupV2Convo {
 
         let mut convo = GroupV2Convo {
             convo_id: conv.id().to_string(),
+            provider,
             conversation: conv,
             pending_invites: HashMap::new(),
             member_directory: HashMap::new(),
@@ -274,6 +290,36 @@ impl GroupV2Convo {
         convo.after_op(service_ctx, None)?; // flush join broadcast + schedule wakeup
 
         Ok(convo)
+    }
+
+    /// Copies the key package a welcome names from the store into the conversation's in-memory MLS
+    /// state, where de-mls looks for it. A welcome naming none of ours copies nothing, and the join then
+    /// reports it.
+    fn copy_key_package(
+        provider: &MlsEphemeralPqProvider,
+        key_packages: KeyPackages<'_>,
+        welcome_bytes: &[u8],
+    ) -> Result<(), ChatError> {
+        let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(welcome_bytes)?;
+        let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
+            return Err(ChatError::ProtocolExpectation(
+                "something else",
+                "Welcome".into(),
+            ));
+        };
+        for secrets in welcome.secrets() {
+            let hash_ref = secrets.new_member();
+            if let Some(bundle) = key_packages
+                .get::<KeyPackageBundle>(&hash_ref)
+                .map_err(ChatError::generic)?
+            {
+                provider
+                    .storage()
+                    .write_key_package(&hash_ref, &bundle)
+                    .map_err(ChatError::generic)?;
+            }
+        }
+        Ok(())
     }
 
     fn delivery_address_from_id(convo_id: &str) -> String {
@@ -372,33 +418,33 @@ impl<S> Convo<S> for GroupV2Convo
 where
     S: ExternalServices,
 {
-    #[instrument(name = "groupv2.send_content", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self), content))]
+    #[instrument(name = "groupv2.send_content", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self), content))]
     fn send_content(
         &mut self,
-        service_ctx: &mut super::ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
-        let reliable = service_ctx.causal.on_send(
+        let reliable = cx.services.causal.on_send(
             &self.convo_id,
-            service_ctx.mls_identity.signer_key(),
+            cx.services.mls_identity.signer_key(),
             content,
         );
 
-        let own_epoch = trace::own_epoch(self, service_ctx.mls_identity.signer_key());
+        let own_epoch = trace::own_epoch(self, cx.services.mls_identity.signer_key());
         self.conversation.send_message(
-            &service_ctx.mls_provider,
-            &service_ctx.mls_identity,
+            &self.provider,
+            &cx.services.mls_identity,
             reliable.encode_to_vec(),
         )?;
-        let (_, post) = self.after_op(service_ctx, own_epoch)?;
+        let (_, post) = self.after_op(cx.services, own_epoch)?;
         trace::sent(own_epoch, post.as_deref());
         Ok(reliable.message_id)
     }
 
-    #[instrument(name = "groupv2.handle_frame", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
+    #[instrument(name = "groupv2.handle_frame", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
     fn handle_payload(
         &mut self,
-        service_ctx: &mut super::ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         payload: &[u8],
         _delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -421,36 +467,38 @@ where
             _ => return Ok(ConvoOutcome::empty(self.convo_id.clone())),
         };
 
-        let own_epoch = trace::own_epoch(self, service_ctx.mls_identity.signer_key());
+        let own_epoch = trace::own_epoch(self, cx.services.mls_identity.signer_key());
         let processed = self.conversation.process_inbound(
-            &service_ctx.mls_provider,
-            &service_ctx.mls_identity,
+            &self.provider,
+            &cx.services.mls_identity,
             &frame.sender_app_id,
             &inner,
         );
         let heard = trace::inbound(self, own_epoch, &bytes, &inner, &processed);
         processed?;
         self.conversation
-            .poll(&service_ctx.mls_provider, &service_ctx.mls_identity);
-        let (events, _) = self.after_op(service_ctx, own_epoch)?; // route + publish + re-arm, returns events
-        let outcome = self.outcome_from_events(service_ctx, &events)?;
+            .poll(&self.provider, &cx.services.mls_identity);
+        let (events, _) = self.after_op(cx.services, own_epoch)?; // route + publish + re-arm, returns events
+        let outcome = self.outcome_from_events(cx.services, &events)?;
         trace::read(heard, &events, &outcome.observations);
         Ok(outcome)
     }
 
-    #[instrument(name = "groupv2.wakeup", skip_all, fields(user_id = %ctx.mls_identity.display_name(), signer = %Short(ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
-    fn wakeup(&mut self, ctx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError> {
+    #[instrument(name = "groupv2.wakeup", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
+    fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError> {
         info!(convo = %self.convo_id, "Wakeup");
 
-        let own_epoch = trace::own_epoch(self, ctx.mls_identity.signer_key());
-        let poll_outcome = self.conversation.poll(&ctx.mls_provider, &ctx.mls_identity);
+        let own_epoch = trace::own_epoch(self, cx.services.mls_identity.signer_key());
+        let poll_outcome = self
+            .conversation
+            .poll(&self.provider, &cx.services.mls_identity);
         if poll_outcome.leave_requested {
             // Commit ejected us (or join expired). Real handling - drops
             // this convo from its map;
             tracing::warn!(convo = %self.convo_id, "conversation requested teardown");
         }
-        let (events, _) = self.after_op(ctx, own_epoch)?; // publish what poll produced + re-arm alarm
-        self.outcome_from_events(ctx, &events)
+        let (events, _) = self.after_op(cx.services, own_epoch)?; // publish what poll produced + re-arm alarm
+        self.outcome_from_events(cx.services, &events)
     }
 
     fn handle_delivery_report(
@@ -469,15 +517,15 @@ impl<S> GroupConvo<S> for GroupV2Convo
 where
     S: ExternalServices,
 {
-    #[instrument(name = "groupv2.add_member", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
+    #[instrument(name = "groupv2.add_member", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
     fn add_signer(
         &mut self,
-        service_ctx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
         // Fetch every signer's key package + joiner credential up front (deduped),
         // failing before any proposal opens if one has no key package.
-        let members_to_add = fetch_key_packages(service_ctx, members)?;
+        let members_to_add = fetch_key_packages(cx.services, members)?;
         // Skip installations already seated. The signature key names one.
         let existing: HashSet<Vec<u8>> = self
             .conversation
@@ -486,7 +534,7 @@ where
             .map(|m| m.signature_key.clone())
             .collect();
 
-        let own_epoch = trace::own_epoch(self, service_ctx.mls_identity.signer_key());
+        let own_epoch = trace::own_epoch(self, cx.services.mls_identity.signer_key());
         let mut result = Ok(());
         let mut added = false;
         for FetchedMember {
@@ -501,8 +549,8 @@ where
             self.pending_invites
                 .insert(signature_key.clone(), credential);
             match self.conversation.add_member(
-                &service_ctx.mls_provider,
-                &service_ctx.mls_identity,
+                &self.provider,
+                &cx.services.mls_identity,
                 &key_package,
             ) {
                 Ok(()) => added = true,
@@ -524,22 +572,22 @@ where
         // whose events this method would drop.
         if added {
             self.conversation
-                .poll(&service_ctx.mls_provider, &service_ctx.mls_identity);
+                .poll(&self.provider, &cx.services.mls_identity);
         }
         // Flush even on a mid-loop failure: proposals already opened must be
         // published and the wakeup re-armed, or they sit dormant until an
         // unrelated frame drives the conversation.
-        let flushed = self.after_op(service_ctx, own_epoch).map(drop);
+        let flushed = self.after_op(cx.services, own_epoch).map(drop);
         result.and(flushed)
     }
 
     /// Opens one de-mls removal round per named member: the group votes, so a
     /// member is still seated when this returns and the commit ejecting them
     /// surfaces later as a `MembersChanged`.
-    #[instrument(name = "groupv2.remove_member", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
+    #[instrument(name = "groupv2.remove_member", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
     fn remove_signer(
         &mut self,
-        service_ctx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         members: &[SignerRef],
     ) -> Result<(), ChatError> {
         if let Some(me) = self.own_signer()
@@ -554,14 +602,13 @@ where
             return Err(ChatError::NotAGroupMember);
         }
 
-        let own_epoch = trace::own_epoch(self, service_ctx.mls_identity.signer_key());
+        let own_epoch = trace::own_epoch(self, cx.services.mls_identity.signer_key());
         let mut result = Ok(());
         for target in &targets {
-            match self.conversation.remove_member(
-                &service_ctx.mls_provider,
-                &service_ctx.mls_identity,
-                target,
-            ) {
+            match self
+                .conversation
+                .remove_member(&self.provider, &cx.services.mls_identity, target)
+            {
                 Ok(()) => {}
                 // Left or leaf reused since we resolved the seats; skip it.
                 Err(ConversationError::MemberGone) => {}
@@ -571,7 +618,7 @@ where
                 }
             }
         }
-        let flushed = self.after_op(service_ctx, own_epoch).map(drop);
+        let flushed = self.after_op(cx.services, own_epoch).map(drop);
         result.and(flushed)
     }
 

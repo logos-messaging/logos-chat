@@ -617,3 +617,19 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
             .expect("raya signers"),
     );
 }
+
+/// Each member's MLS state lands in the store under the conversation's scope,
+/// and the key package Raya joined with stays under her signer.
+#[test]
+fn mls_state_is_stored_in_the_conversation_scope() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    for member in 0..2 {
+        assert!(!h.client(member).stored("GroupV3", &convo).is_empty());
+    }
+    let raya_signer = h.raya().signer_key().to_string();
+    assert!(!h.raya().stored("KeyPackages", &raya_signer).is_empty());
+}

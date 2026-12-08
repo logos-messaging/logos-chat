@@ -7,7 +7,7 @@ use arboard::Clipboard;
 use crossbeam_channel::Receiver;
 use logos_chat::{
     AccountAddr, AuthService, ChatClient, ConversationClass, ConversationStore, Event,
-    GroupMetadata, RegistrationService, SyncState, Transport,
+    GroupMetadata, KvStore, RegistrationService, SyncState, Transport,
 };
 use message_types::ContentId;
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ where
     T: Transport,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     pub client: ChatClient<T, R, A, S>,
     events: Receiver<Event>,
@@ -134,7 +134,7 @@ where
     T: Transport,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send,
+    S: KvStore + ConversationStore + Send,
 {
     pub fn new(
         client: ChatClient<T, R, A, S>,

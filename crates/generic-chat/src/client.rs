@@ -6,7 +6,7 @@ use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use libchat::{
     AuthService, ConversationId, ConversationStore, ConvoMetadata, ConvoOutcome, Core, DeliveryAck,
-    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, MessageId, MissingMessage,
+    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, KvStore, MessageId, MissingMessage,
     Observation, ParticipantId, PayloadOutcome, PublishReceipt, RegistrationService, SyncState,
 };
 use logos_account::AccountAddr;
@@ -89,7 +89,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     /// `parking_lot::Mutex` for its eventual fairness: an inbound burst can't
     /// starve caller operations of the lock.
@@ -107,7 +107,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     pub fn new(
         installation: Installation,
@@ -413,7 +413,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     fn drop(&mut self) {
         // Dropping the sender disconnects the worker's shutdown channel, waking
@@ -428,7 +428,7 @@ where
 /// Background loop: block until an inbound payload or shutdown arrives, drive
 /// the core on each payload, and forward events. No polling — `select!` parks
 /// the thread until one of the channels is ready.
-fn worker_loop<T, R, A, S: ConversationStore + 'static>(
+fn worker_loop<T, R, A, S: KvStore + ConversationStore + 'static>(
     core: Arc<Mutex<ClientCore<T, R, A, S>>>,
     inbound: Receiver<InboundPayload>,
     mut delivery_reports: Receiver<DeliveryReport>,
