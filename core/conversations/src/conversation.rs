@@ -1,4 +1,4 @@
-mod direct_v1;
+mod direct;
 pub mod group_v1;
 mod group_v2;
 mod group_v3;
@@ -13,7 +13,7 @@ use crate::outcomes::ConvoOutcome;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::types::{ConvoMetadata, DebugData, DeliveryInfo};
 use crate::utils::{blake2b_hex, hash_size};
-pub use direct_v1::DirectV1Convo;
+pub use direct::convo_types::*;
 pub use group_v1::GroupV1Convo;
 pub use group_v2::{GroupV2Convo, GroupV2Frame, GroupV2Payload};
 #[cfg(any(test, feature = "test-support"))]
@@ -22,6 +22,11 @@ pub use group_v3::{GroupV3Convo, SyncState};
 
 pub type ConversationId = String;
 pub type ConversationIdRef<'a> = &'a str;
+
+/// Tells apart the payloads a conversation receives under its additional convo ids. Each
+/// conversation type picks its own; opaque to `Core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PayloadTag(pub u8);
 
 /// Identifies one message within a conversation, as carried by the
 /// causal-history envelope. Handed back by a send so a caller can match later
@@ -70,6 +75,27 @@ pub(crate) trait Convo<S: ExternalServices>:
         message_id: &str,
         info: &DeliveryInfo,
     ) -> Result<(), ChatError>;
+
+    // Defaults below: a conversation overrides only what it uses.
+
+    /// Ids this conversation also receives payloads under, each with the tag its payloads are
+    /// handed back with. Not conversations of their own.
+    fn additional_convo_ids(&self) -> Vec<(ConversationId, PayloadTag)> {
+        Vec::new()
+    }
+
+    /// Handles a payload sent under one of [`Self::additional_convo_ids`].
+    fn handle_additional_payload(
+        &mut self,
+        _cx: &mut ServiceContext<S>,
+        _tag: PayloadTag,
+        _payload: &[u8],
+    ) -> Result<ConvoOutcome, ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Additional payload".into(),
+        ))
+    }
 }
 
 /// Base functionality for every conversation kind.
