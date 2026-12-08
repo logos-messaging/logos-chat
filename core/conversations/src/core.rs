@@ -6,7 +6,7 @@ use crate::conversation::{
 use crate::identity::{AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef};
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
-use crate::storage::{ConversationKind, ConversationMeta, ConversationStore};
+use crate::storage::{ConversationMeta, ConversationStore};
 use crate::tracked_delivery::{TrackedDelivery, TrackedMessage};
 use crate::types::{ConvoMetadata, DebugData};
 use crate::{
@@ -214,7 +214,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let mut convo = GroupV1Convo::new(&mut self.services)?;
         self.services.store.save_conversation(&ConversationMeta {
             local_convo_id: convo.id().to_string(),
-            kind: ConversationKind::GroupV1,
+            convo_type: convo.type_name().into(),
         })?;
         convo.add_signer(&mut self.services, &signers)?;
         let convo_id = convo.id().to_string();
@@ -707,15 +707,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.cached_convos.contains_key(id) || self.additional_convo_ids.contains_key(id)
     }
 
-    /// Rebuilds a conversation from storage — the one site that branches on
-    /// `ConversationKind`.
+    /// Rebuilds a conversation from storage: the one site that branches on the type name a record
+    /// stores.
     fn load_convo(&mut self, convo_id: &str) -> Result<Box<dyn Convo<S>>, ChatError> {
         let record = self.load_conversation_meta(convo_id)?;
-        Ok(match record.kind {
-            ConversationKind::GroupV1 => Box::new(self.load_mls_convo(&record.local_convo_id)?),
-            ConversationKind::Unknown(_) => {
-                return Err(ChatError::UnsupportedConvoType(record.kind.as_str().into()));
-            }
+        Ok(match record.convo_type.as_str() {
+            GroupV1Convo::TYPE_NAME => Box::new(self.load_mls_convo(&record.local_convo_id)?),
+            other => return Err(ChatError::UnsupportedConvoType(other.into())),
         })
     }
 

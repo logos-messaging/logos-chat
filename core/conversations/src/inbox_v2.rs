@@ -2,7 +2,7 @@ mod identity;
 mod mls_provider;
 
 use crate::errors::SendError;
-use crate::storage::{ConversationKind, ConversationMeta, ConversationStore};
+use crate::storage::{ConversationMeta, ConversationStore};
 use chat_proto::logoschat::envelope::EnvelopeV1;
 use de_mls::protos::de_mls::messages::v1::MemberWelcome;
 use openmls::prelude::tls_codec::Serialize;
@@ -21,6 +21,7 @@ use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::Identified as _;
+use crate::conversation::Typed as _;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
 use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
@@ -204,7 +205,7 @@ impl InboxV2 {
         // TODO: (P3) Implement From<Convo> for ConversationMeta
         let meta = ConversationMeta {
             local_convo_id: convo.id().to_string(),
-            kind: ConversationKind::GroupV1,
+            convo_type: convo.type_name().into(),
         };
         cx.store.save_conversation(&meta)?;
         // TODO: (P1) Persist state

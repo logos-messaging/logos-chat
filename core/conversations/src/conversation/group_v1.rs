@@ -257,9 +257,13 @@ impl Identified for GroupV1Convo {
     }
 }
 
+impl GroupV1Convo {
+    pub(crate) const TYPE_NAME: &'static str = "GroupV1";
+}
+
 impl Typed for GroupV1Convo {
     fn type_name(&self) -> &'static str {
-        "GroupV1"
+        Self::TYPE_NAME
     }
 }
 
