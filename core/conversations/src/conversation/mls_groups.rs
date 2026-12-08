@@ -1,11 +1,12 @@
 use openmls::{
     extensions::{Extension, Extensions, UnknownExtension},
-    group::{MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
+    group::{GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
     prelude::SenderRatchetConfiguration,
 };
 
 use crate::{
     ChatError, ExternalServices, Signer,
+    conversation::mls_storage::MlsAdapter,
     conversation::{
         ConvoBase,
         mls_extensions::{
@@ -13,6 +14,7 @@ use crate::{
         },
     },
     errors::TypeConversionError,
+    kv::ScopedKvStore,
     service_context::ServiceContext,
 };
 
@@ -98,15 +100,19 @@ pub fn sender_ratchet_config() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(OUT_OF_ORDER_TOLERANCE, default.maximum_forward_distance())
 }
 
+/// Creates the MLS group `group_id` names, its state in `kv`.
 pub fn create_group<S: ExternalServices>(
     cx: &mut ServiceContext<S>,
+    kv: ScopedKvStore<'_>,
+    group_id: GroupId,
     name: &str,
     desc: &str,
 ) -> Result<MlsGroup, ChatError> {
-    MlsGroup::new(
-        &cx.mls_provider,
+    MlsGroup::new_with_group_id(
+        &cx.mls(MlsAdapter::Convo(kv)),
         &cx.mls_identity,
         &group_create_config(name, desc),
+        group_id,
         cx.mls_identity.get_credential(),
     )
     .map_err(|e| ChatError::GroupCreate(e.to_string()))

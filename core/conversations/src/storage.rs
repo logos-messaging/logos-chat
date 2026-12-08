@@ -35,7 +35,7 @@ pub enum StorageError {
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
 /// The name an owner files its state under: a conversation type's name such as GroupV1, or
-/// InboxV2 for the key packages it mints. The substrate stores the name and never reads it.
+/// KeyPackages for a signer's key packages. The substrate stores the name and never reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Namespace(&'static str);
 

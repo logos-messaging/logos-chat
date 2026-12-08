@@ -6,6 +6,7 @@ use crate::{
     conversation::{
         ConversationIdRef, Convo, ConvoBase, Debuggable, GroupV3Convo, Identified, Typed,
     },
+    kv::ScopedKvStore,
     service_context::ServiceContext,
 };
 
@@ -21,11 +22,13 @@ impl DirectV2Convo {
     /// Create a new DM
     pub fn create<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut inner_group = DelegateGroup::initialize_group(cx, "DM", "")?;
+        let mut inner_group = DelegateGroup::initialize_group(cx, kv, convo_id, "DM", "")?;
 
-        inner_group.add_founding_signers(cx, signers)?;
+        inner_group.add_founding_signers(cx, kv, signers)?;
         Ok(Self { inner_group })
     }
 }
@@ -59,25 +62,29 @@ where
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
-        self.inner_group.send_content(cx, content)
+        self.inner_group.send_content(cx, kv, content)
     }
 
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.handle_payload(cx, payload, delivery_info)
+        self.inner_group
+            .handle_payload(cx, kv, payload, delivery_info)
     }
 
     fn wakeup(
         &mut self,
         service_ctx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.wakeup(service_ctx)
+        self.inner_group.wakeup(service_ctx, kv)
     }
 
     fn handle_delivery_report(

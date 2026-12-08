@@ -1,5 +1,6 @@
+use crate::conversation::mls_storage::MlsAdapter;
+use crate::kv::ScopedKvStore;
 use openmls::group::StagedCommit;
-use openmls_traits::OpenMlsProvider as _;
 use tracing::{info, warn};
 
 use crate::conversation::mls_groups::HasMlsConvo as _;
@@ -36,11 +37,8 @@ impl GroupV3Convo {
     }
 
     /// Discards the pending commit, so one that never went out does not wedge the group.
-    pub(super) fn discard_pending_commit<S: ExternalServices>(&mut self, cx: &ServiceContext<S>) {
-        if let Err(e) = self
-            .mls_group
-            .clear_pending_commit(cx.mls_provider.storage())
-        {
+    pub(super) fn discard_pending_commit(&mut self, kv: ScopedKvStore<'_>) {
+        if let Err(e) = self.mls_group.clear_pending_commit(&MlsAdapter::Convo(kv)) {
             warn!(convo = %self.convo_id, error = %e, "failed to clear pending commit");
         }
     }
@@ -61,6 +59,7 @@ impl GroupV3Convo {
     pub(super) fn finalize_deferred_commit<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         fingerprint: &EpochFingerprint,
     ) -> Result<ConvoOutcome, ChatError> {
         let deferred = self
@@ -84,7 +83,9 @@ impl GroupV3Convo {
                     .pending_commit()
                     .map(|commit| readd::readded_signers(&self.mls_group, commit))
                     .unwrap_or_default();
-                self.mls_group.merge_pending_commit(&cx.mls_provider)?;
+                self.mls_group
+                    .merge_pending_commit(&cx.mls(MlsAdapter::Convo(kv)))
+                    .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 payloads
             }
@@ -94,7 +95,7 @@ impl GroupV3Convo {
                 }
                 let readded = readd::readded_signers(&self.mls_group, &commit);
                 self.mls_group
-                    .merge_staged_commit(&cx.mls_provider, commit)
+                    .merge_staged_commit(&cx.mls(MlsAdapter::Convo(kv)), commit)
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 vec![]

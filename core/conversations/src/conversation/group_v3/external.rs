@@ -16,7 +16,6 @@
 //! [draft-mahy-mls-private-external]: https://datatracker.ietf.org/doc/html/draft-mahy-mls-private-external-01
 
 use openmls::group::MlsGroup;
-use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::{HpkeKeyPair, SignatureScheme};
 use prost::Message;
@@ -99,23 +98,17 @@ pub(super) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 ///
 /// Uses the plain exporter: `safe_export_secret` ratchets per call, so members
 /// would disagree.
-pub fn derive_external_keys<P: OpenMlsProvider>(
+pub fn derive_external_keys(
     group: &MlsGroup,
-    provider: &P,
+    crypto: &impl OpenMlsCrypto,
 ) -> Result<HpkeKeyPair, ExternalError> {
     let ciphersuite = group.ciphersuite();
 
     let ikm = group
-        .export_secret(
-            provider.crypto(),
-            EXPORTER_LABEL,
-            &[],
-            ciphersuite.hash_length(),
-        )
+        .export_secret(crypto, EXPORTER_LABEL, &[], ciphersuite.hash_length())
         .map_err(|e| ExternalError::Derive(e.to_string()))?;
 
-    provider
-        .crypto()
+    crypto
         .derive_hpke_keypair(ciphersuite.hpke_config(), &ikm)
         .map_err(|e| ExternalError::Derive(e.to_string()))
 }
@@ -238,6 +231,7 @@ pub enum ExternalError {
 pub(super) mod tests {
     use super::*;
     use crate::inbox_v2::MlsEphemeralPqProvider;
+    use openmls_traits::OpenMlsProvider as _;
 
     pub fn provider() -> MlsEphemeralPqProvider {
         MlsEphemeralPqProvider::new().expect("provider")

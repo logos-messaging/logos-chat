@@ -14,12 +14,11 @@ use crate::kv::KvTransaction;
 
 use super::{KeyPackages, MlsAdapter, MlsPersistentPqProvider, MlsStorageError};
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
-use crate::conversation::{DirectV1Convo, GroupV1Convo, GroupV2Convo, GroupV3Convo};
+use crate::conversation::{DirectV1Convo, GroupV1Convo, GroupV3Convo};
 use crate::inbox_v2::{CIPHER_SUITE, MlsIdentityProvider};
 
 const DIRECT_V1: Namespace = Namespace::new(DirectV1Convo::TYPE_NAME);
 const GROUP_V1: Namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
-const GROUP_V2: Namespace = Namespace::new(GroupV2Convo::TYPE_NAME);
 const GROUP_V3: Namespace = Namespace::new(GroupV3Convo::TYPE_NAME);
 
 struct TestIdentity {
@@ -57,9 +56,11 @@ impl IdentityProvider for TestIdentity {
     }
 }
 
-/// The key package scope of the test signer.
+const SIGNER: &str = "5167";
+
+/// The key packages of the test signer.
 fn key_packages<'a>(tx: &'a KvTransaction<'_>) -> KeyPackages<'a> {
-    KeyPackages::new(tx.scope(Namespace::new("key_packages"), "signer"))
+    KeyPackages::for_signer(tx, SIGNER)
 }
 
 fn create_config() -> MlsGroupCreateConfig {
@@ -155,7 +156,7 @@ fn two_conversations_hold_the_same_keys_and_purging_one_leaves_the_other() {
     let store = MemStore::new();
     let crypto = Arc::new(LibcruxCryptoProvider::new().unwrap());
     let direct = create_group(&store, &crypto, DIRECT_V1);
-    let group = create_group(&store, &crypto, GROUP_V2);
+    let group = create_group(&store, &crypto, GROUP_V3);
 
     let direct_instance = hex::encode(direct.as_slice());
     let group_instance = hex::encode(group.as_slice());
@@ -174,7 +175,7 @@ fn two_conversations_hold_the_same_keys_and_purging_one_leaves_the_other() {
             .collect()
     };
     let group_scope = Scope {
-        ns: GROUP_V2,
+        ns: GROUP_V3,
         instance: &group_instance,
     };
     let direct_keys = keys(direct_scope);
@@ -184,7 +185,7 @@ fn two_conversations_hold_the_same_keys_and_purging_one_leaves_the_other() {
     tx.delete_scope(&direct_scope).unwrap();
 
     assert!(keys(direct_scope).is_empty());
-    let adapter = MlsAdapter::Convo(tx.scope(GROUP_V2, &group_instance));
+    let adapter = MlsAdapter::Convo(tx.scope(GROUP_V3, &group_instance));
     assert!(MlsGroup::load(&adapter, &group).unwrap().is_some());
 }
 
@@ -282,26 +283,22 @@ fn a_welcome_finds_its_key_package_outside_any_conversation_and_joins_into_one()
     let processed = ProcessedWelcome::new_from_welcome(
         &provider,
         &MlsGroupJoinConfig::builder().build(),
-        welcome.clone(),
+        welcome,
     )
     .unwrap();
 
     assert_eq!(processed.unverified_group_info().group_id(), &group_id);
 
-    // A join in one call reads the key package and writes the group.
+    // The group id names the scope the join then writes into.
     let provider = MlsPersistentPqProvider::new(
         crypto.clone(),
-        MlsAdapter::Join(raya_tx.scope(GROUP_V1, &instance), key_packages(&raya_tx)),
+        MlsAdapter::Convo(raya_tx.scope(GROUP_V1, &instance)),
     );
-    StagedWelcome::new_from_welcome(
-        &provider,
-        &MlsGroupJoinConfig::builder().build(),
-        welcome,
-        None,
-    )
-    .unwrap()
-    .into_group(&provider)
-    .unwrap();
+    processed
+        .into_staged_welcome(&provider, None)
+        .unwrap()
+        .into_group(&provider)
+        .unwrap();
     raya_tx.commit().unwrap();
 
     let raya_tx = KvTransaction::begin(&raya_store).unwrap();
@@ -309,11 +306,38 @@ fn a_welcome_finds_its_key_package_outside_any_conversation_and_joins_into_one()
     assert!(MlsGroup::load(&adapter, &group_id).unwrap().is_some());
     // The key package scope holds only the last-resort key package.
     let key_package_prefix = format!("mls/{CURRENT_VERSION}/key_package/");
-    let key_package_scope = raya_tx.scope(Namespace::new("key_packages"), "signer");
+    let key_package_scope = raya_tx.scope(super::key_packages::NAMESPACE, SIGNER);
     let kept = key_package_scope.scan_prefix(b"mls/").unwrap();
     assert!(!kept.is_empty());
     assert!(
         kept.iter()
             .all(|(key, _)| key.starts_with(key_package_prefix.as_bytes()))
     );
+}
+
+#[test]
+fn key_packages_for_one_signer_are_shared_and_another_signer_sees_none() {
+    let store = MemStore::new();
+    let crypto = Arc::new(LibcruxCryptoProvider::new().unwrap());
+    let identity = TestIdentity::new("raya");
+    let tx = KvTransaction::begin(&store).unwrap();
+
+    let minted = {
+        let provider = MlsPersistentPqProvider::new(
+            crypto.clone(),
+            MlsAdapter::KeyPackages(key_packages(&tx)),
+        );
+        build_key_package_in(&provider, &identity).unwrap()
+    };
+    let hash_ref = minted.key_package().hash_ref(crypto.as_ref()).unwrap();
+
+    let found: Option<KeyPackageBundle> =
+        KeyPackages::for_signer(&tx, SIGNER).get(&hash_ref).unwrap();
+    assert_eq!(
+        found.map(|bundle| bundle.key_package().clone()),
+        Some(minted.key_package().clone())
+    );
+    let other: Option<KeyPackageBundle> =
+        KeyPackages::for_signer(&tx, "7a3e").get(&hash_ref).unwrap();
+    assert!(other.is_none());
 }

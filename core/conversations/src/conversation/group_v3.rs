@@ -30,11 +30,11 @@ use std::time::Duration;
 
 use openmls::ciphersuite::hash_ref::ProposalRef;
 use openmls::framing::ProtocolMessage;
-use openmls::group::{MlsGroup, StagedWelcome};
+use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, StagedWelcome};
 use openmls::key_packages::KeyPackage;
 use openmls::messages::Welcome;
 use openmls::prelude::GroupId;
-use openmls_traits::OpenMlsProvider;
+use openmls_traits::random::OpenMlsRand;
 use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use sds::StartPoint;
@@ -43,12 +43,14 @@ use tracing::{Span, debug, info, instrument, warn};
 
 use crate::AddressedEnvelope;
 use crate::conversation::mls_groups::{HasMlsConvo, create_group, group_join_config};
+use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{
     ConversationId, ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, Identified,
     PayloadTag, Typed,
 };
+use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
@@ -127,34 +129,60 @@ impl GroupV3Convo {
     #[instrument(name = "groupv3.new", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: &str,
         name: &str,
         desc: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut convo = Self::initialize_group(cx, name, desc)?;
-        convo.add_founding_signers(cx, signers)?;
+        let mut convo = Self::initialize_group(cx, kv, convo_id, name, desc)?;
+        convo.add_founding_signers(cx, kv, signers)?;
         Ok(convo)
     }
 
-    /// Joins from a Welcome, starting our SDS channel at `start`, the commit that added us. Also
-    /// returns whether it replaced a group we held: one we were removed from, or one a re-add we
-    /// asked for answers.
+    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
+    /// scope holding it can be bound first.
+    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
+        Self::convo_id_for(&GroupId::random(rand))
+    }
+
+    /// The conversation id an MLS group id spells.
+    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
+        hex::encode(group_id.as_slice())
+    }
+
+    /// Decrypts a Welcome far enough to name the group it admits us to. Only key packages are
+    /// read, so the scope the group lands in can be bound from the id this returns.
+    pub fn process_welcome<S: ExternalServices>(
+        cx: &ServiceContext<S>,
+        key_packages: KeyPackages<'_>,
+        welcome: Welcome,
+    ) -> Result<ProcessedWelcome, ChatError> {
+        ProcessedWelcome::new_from_welcome(
+            &cx.mls(MlsAdapter::KeyPackages(key_packages)),
+            &group_join_config(),
+            welcome,
+        )
+        .map_err(ChatError::generic)
+    }
+
+    /// Joins the group a processed Welcome names into `kv`, starting our SDS channel at `start`,
+    /// the commit that added us. Also returns whether it replaced a group we held: one we were
+    /// removed from, or one a re-add we asked for answers.
     #[instrument(name = "groupv3.new_from_welcome", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
-        welcome: Welcome,
+        kv: ScopedKvStore<'_>,
+        processed: ProcessedWelcome,
         start: StartPoint,
     ) -> Result<(Self, bool), ChatError> {
-        let staged =
-            StagedWelcome::build_from_welcome(&cx.mls_provider, &group_join_config(), welcome)
-                .map_err(ChatError::generic)?
-                .replace_old_group()
-                .build()
-                .map_err(ChatError::generic)?;
-        let held = held_group_to_replace(cx, &staged)?;
-        let mls_group = staged
-            .into_group(&cx.mls_provider)
+        let provider = cx.mls(MlsAdapter::Convo(kv));
+        let staged = JoinBuilder::new(&provider, processed)
+            .replace_old_group()
+            .build()
             .map_err(ChatError::generic)?;
+        let held = held_group_to_replace(cx, kv, &staged)?;
+        let mls_group = staged.into_group(&provider).map_err(ChatError::generic)?;
 
         let mut convo = Self::from_group(cx, mls_group, Some(start))?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
@@ -165,7 +193,7 @@ impl GroupV3Convo {
             convo.init(cx)?;
         }
         if let Some(held) = &held {
-            forget_held_group(cx, held, &convo.mls_group)?;
+            forget_held_group(kv, held, &convo.mls_group)?;
             cx.readd_pending.remove(&convo.convo_id);
             info!(convo = %convo.convo_id, "a Welcome replaced a group we held");
         }
@@ -175,11 +203,13 @@ impl GroupV3Convo {
 
     pub(super) fn initialize_group<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: &str,
         name: &str,
         desc: &str,
     ) -> Result<Self, ChatError> {
-        // Create MlsGroup
-        let mls_group = create_group(cx, name, desc)?;
+        let group_id = GroupId::from_slice(&hex::decode(convo_id).map_err(ChatError::generic)?);
+        let mls_group = create_group(cx, kv, group_id, name, desc)?;
         let convo = Self::from_group(cx, mls_group, None)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);
@@ -193,12 +223,13 @@ impl GroupV3Convo {
     pub(crate) fn add_founding_signers<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
         if self.mls_group.members().count() != 1 || self.mls_group.pending_commit().is_some() {
             return Err(ChatError::generic("founding signers need a group of one"));
         }
-        let Some(invites) = self.stage_add(cx, signers)? else {
+        let Some(invites) = self.stage_add(cx, kv, signers)? else {
             return Ok(());
         };
         let fingerprint = self
@@ -211,7 +242,7 @@ impl GroupV3Convo {
         // use the `finalize_deferred_commit` to maintain logging and extra handling.
         self.deferred_commits
             .insert(fingerprint.clone(), DeferredCommit::Pending(invites));
-        self.finalize_deferred_commit(cx, &fingerprint)?;
+        self.finalize_deferred_commit(cx, kv, &fingerprint)?;
         Ok(())
     }
 
@@ -220,6 +251,7 @@ impl GroupV3Convo {
     fn stage_add<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signers: &[SignerKey],
     ) -> Result<Option<Vec<AddressedEnvelope>>, ChatError> {
         // filter for duplicates and existing signers
@@ -234,11 +266,15 @@ impl GroupV3Convo {
 
         let (commit_msg, welcome, _) = self
             .mls_group
-            .add_members(&cx.mls_provider, &cx.mls_identity, key_packages.as_slice())
+            .add_members(
+                &cx.mls(MlsAdapter::Convo(kv)),
+                &cx.mls_identity,
+                key_packages.as_slice(),
+            )
             .map_err(ChatError::generic)?;
 
         // Commit sent prior to deferring, as the `StartPoint` must be known prior to creating invites
-        let commit = self.send_pending_commit(cx, commit_msg)?;
+        let commit = self.send_pending_commit(cx, kv, commit_msg)?;
 
         let invites = key_packages
             .iter()
@@ -293,11 +329,12 @@ const READD_WELCOME_WAIT: Duration = Duration::from_secs(360);
 /// pending re-add as they were.
 fn held_group_to_replace<S: ExternalServices>(
     cx: &ServiceContext<S>,
+    kv: ScopedKvStore<'_>,
     staged: &StagedWelcome,
 ) -> Result<Option<MlsGroup>, ChatError> {
     let group_id = staged.group_context().group_id();
     let Some(held) =
-        MlsGroup::load(cx.mls_provider.storage(), group_id).map_err(ChatError::generic)?
+        MlsGroup::load(&MlsAdapter::Convo(kv), group_id).map_err(ChatError::generic)?
     else {
         return Ok(None);
     };
@@ -344,12 +381,12 @@ fn held_group_to_replace<S: ExternalServices>(
 }
 
 /// Drop what the new group, stored under the same id, did not overwrite.
-fn forget_held_group<S: ExternalServices>(
-    cx: &ServiceContext<S>,
+fn forget_held_group(
+    kv: ScopedKvStore<'_>,
     held: &MlsGroup,
     new: &MlsGroup,
 ) -> Result<(), ChatError> {
-    let storage = cx.mls_provider.storage();
+    let storage = &MlsAdapter::Convo(kv);
     let group_id = held.group_id();
     let (epoch, leaf) = (held.epoch(), held.own_leaf_index());
     if (epoch, leaf) != (new.epoch(), new.own_leaf_index()) {
@@ -418,11 +455,12 @@ impl GroupV3Convo {
     fn receive_external<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         frame: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
         match external::admit_frame(frame) {
             Some(external::Inbound::Beacon(beacon)) => {
-                let crypto = cx.mls_provider.crypto();
+                let crypto = cx.crypto.as_ref();
                 let keys = self.mls_group.members().map(|m| m.signature_key);
                 if let Some(peer) =
                     self.beacons
@@ -432,7 +470,7 @@ impl GroupV3Convo {
                 }
                 Ok(self.default_outcome())
             }
-            Some(external::Inbound::Sealed(msg)) => self.receive_sealed(cx, msg),
+            Some(external::Inbound::Sealed(msg)) => self.receive_sealed(cx, kv, msg),
             None => {
                 debug!(convo = %self.convo_id, "refused a malformed external frame");
                 Ok(self.default_outcome())
@@ -461,9 +499,10 @@ where
     fn add_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
-        let Some(invites) = self.stage_add(cx, signers)? else {
+        let Some(invites) = self.stage_add(cx, kv, signers)? else {
             return Ok(());
         };
         self.defer_pending_commit(cx, invites)
@@ -479,6 +518,7 @@ where
     fn remove_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signers: &[crate::SignerRef],
     ) -> Result<(), ChatError> {
         let leaves: Vec<_> = self
@@ -493,16 +533,17 @@ where
 
         let (commit_msg, _welcome, _) = self
             .mls_group
-            .remove_members(&cx.mls_provider, &cx.mls_identity, &leaves)
+            .remove_members(&cx.mls(MlsAdapter::Convo(kv)), &cx.mls_identity, &leaves)
             .map_err(ChatError::generic)?;
 
-        self.send_pending_commit(cx, commit_msg)?;
+        self.send_pending_commit(cx, kv, commit_msg)?;
         self.defer_pending_commit(cx, vec![])
     }
 
     fn request_readd(
         &mut self,
         cx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         next_answerer: bool,
     ) -> Result<usize, ChatError> {
         GroupV3Convo::request_readd(self, cx, next_answerer)
@@ -512,9 +553,10 @@ where
     fn force_readd(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
-        GroupV3Convo::force_readd(self, cx, signer)
+        GroupV3Convo::force_readd(self, cx, kv, signer)
     }
 
     fn sync_state(&self) -> SyncState {
@@ -530,10 +572,11 @@ where
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<super::MessageId, ChatError> {
         let frame = Frame::from_content(content);
-        self.send_frame(cx, frame).map_err(Into::into)
+        self.send_frame(cx, kv, frame).map_err(Into::into)
     }
 
     /// Unwrap Envelope -> SDS -> MlsDecrypt -> DecodeFrame
@@ -541,12 +584,13 @@ where
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
         let message = EncryptedSdsMessage::decode(payload)?;
         let output = self.channel.receive(cx, message, delivery_info)?;
-        let observations = self.handle_sds_output(cx, output);
+        let observations = self.handle_sds_output(cx, kv, output);
         let mut outcome = ConvoOutcome {
             observations,
             ..self.default_outcome()
@@ -556,21 +600,25 @@ where
     }
 
     #[instrument(name = "groupv3.wakeup", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
-    fn wakeup(&mut self, cx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError> {
+    fn wakeup(
+        &mut self,
+        cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+    ) -> Result<ConvoOutcome, ChatError> {
         cx.wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.convo_id.clone());
         let output = self.channel.tick(cx);
-        let mut observations = self.handle_sds_output(cx, output);
+        let mut observations = self.handle_sds_output(cx, kv, output);
 
         let epoch = self.mls_group.epoch().as_u64();
         if let Some(fingerprint) = self
             .finality
             .finalized(cx.clock.now(), epoch, &self.debug_data)
         {
-            match self.finalize_deferred_commit(cx, &fingerprint) {
+            match self.finalize_deferred_commit(cx, kv, &fingerprint) {
                 Ok(outcome) => {
                     observations.extend(outcome.observations);
-                    observations.extend(self.handle_later_epoch_msgs(cx));
+                    observations.extend(self.handle_later_epoch_msgs(cx, kv));
                 }
                 Err(e) => {
                     warn!(convo = %self.convo_id, error = %e, "failed to finalize deferred commit")
@@ -603,12 +651,13 @@ where
     fn handle_additional_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         tag: PayloadTag,
         payload: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
         match tag {
             RECOVERY => {
-                let mut outcome = self.receive_external(cx, payload)?;
+                let mut outcome = self.receive_external(cx, kv, payload)?;
                 self.report_sync(&mut outcome);
                 Ok(outcome)
             }

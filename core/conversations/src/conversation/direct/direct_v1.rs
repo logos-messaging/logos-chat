@@ -6,6 +6,7 @@ use crate::{
         ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, GroupV1Convo, Identified,
         Typed,
     },
+    kv::ScopedKvStore,
     service_context::ServiceContext,
 };
 
@@ -23,10 +24,12 @@ impl DirectV1Convo {
     // have multiple Installations.
     pub fn new<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: String,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut inner_group = DelegateGroup::new(cx)?;
-        inner_group.add_signer(cx, members)?;
+        let mut inner_group = DelegateGroup::new(cx, kv, convo_id)?;
+        inner_group.add_signer(cx, kv, members)?;
         Ok(Self { inner_group })
     }
 }
@@ -60,25 +63,29 @@ where
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
-        self.inner_group.send_content(cx, content)
+        self.inner_group.send_content(cx, kv, content)
     }
 
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.handle_payload(cx, payload, delivery_info)
+        self.inner_group
+            .handle_payload(cx, kv, payload, delivery_info)
     }
 
     fn wakeup(
         &mut self,
         service_ctx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.wakeup(service_ctx)
+        self.inner_group.wakeup(service_ctx, kv)
     }
 
     fn handle_delivery_report(

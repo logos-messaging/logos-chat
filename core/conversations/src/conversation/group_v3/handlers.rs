@@ -1,3 +1,5 @@
+use crate::conversation::mls_storage::MlsAdapter;
+use crate::kv::ScopedKvStore;
 use openmls::framing::{ApplicationMessage, ProtocolMessage};
 use openmls::prelude::{
     ContentType, Member, ProcessMessageError, ProcessedMessage, ProcessedMessageContent, Sender,
@@ -20,6 +22,7 @@ impl GroupV3Convo {
     pub(super) fn handle_sds_output<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         output: SdsOutput,
     ) -> Vec<Observation> {
         for received in &output.buffered {
@@ -36,7 +39,8 @@ impl GroupV3Convo {
             // Record event after mls_decode
             observations.push(debug_events::sds_released(&message_id, &message));
 
-            match message.and_then(|message| self.handle_sds_message_ready(cx, message_id, message))
+            match message
+                .and_then(|message| self.handle_sds_message_ready(cx, kv, message_id, message))
             {
                 Ok(outcome) => observations.extend(outcome.observations),
                 Err(e) => {
@@ -51,6 +55,7 @@ impl GroupV3Convo {
     fn handle_sds_message_ready<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         message_id: MessageId,
         message: Option<ProtocolMessage>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -58,7 +63,7 @@ impl GroupV3Convo {
             debug!(convo = %self.convo_id, "ignoring non-mls frame");
             return Ok(self.default_outcome());
         };
-        self.handle_mls_protocol_msg(cx, message_id, message)
+        self.handle_mls_protocol_msg(cx, kv, message_id, message)
     }
 
     /// Handle inbound mls encrypted messages. Accepts a successfully decoded ProtocolMessage
@@ -66,6 +71,7 @@ impl GroupV3Convo {
     fn handle_mls_protocol_msg<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         message_id: MessageId,
         protocol_message: ProtocolMessage,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -91,7 +97,7 @@ impl GroupV3Convo {
         let is_commit = protocol_message.content_type() == ContentType::Commit;
         let processed = match self
             .mls_group
-            .process_message(&cx.mls_provider, protocol_message)
+            .process_message(&cx.mls(MlsAdapter::Convo(kv)), protocol_message)
         {
             Ok(processed) => processed,
             Err(ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage)) => {
@@ -115,10 +121,11 @@ impl GroupV3Convo {
     pub(super) fn handle_later_epoch_msgs<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
     ) -> Vec<Observation> {
         let mut observations = Vec::new();
         for (message_id, message) in std::mem::take(&mut self.later_epoch_msgs) {
-            match self.handle_mls_protocol_msg(cx, message_id, message) {
+            match self.handle_mls_protocol_msg(cx, kv, message_id, message) {
                 Ok(outcome) => observations.extend(outcome.observations),
                 Err(e) => warn!(convo = %self.convo_id, error = %e, "dropping deferred message"),
             }

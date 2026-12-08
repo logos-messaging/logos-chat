@@ -6,7 +6,7 @@
 | Issue | https://github.com/logos-messaging/libchat/issues/112 |
 | Discussion | https://github.com/logos-messaging/libchat/discussions/218 |
 | Date | 2026-08-25 |
-| Last revised | 2026-12-07 |
+| Last revised | 2026-12-09 |
 
 ## Context and Problem
 
@@ -32,7 +32,7 @@ flowchart TB
     App["<b>app</b>"]
     Client["<b>client</b>"]
     Core["<b>core</b><br/>conversation list"]
-    Types["<b>conversation types</b><br/>GroupV1 · DirectV1 · GroupV2 · InboxV2"]
+    Types["<b>conversation types</b><br/>GroupV1 · DirectV1 · GroupV3 · InboxV2"]
 
     subgraph Typed["typed layer"]
         KV["<b>ScopedKvStore</b><br/>(key, value)"]
@@ -84,9 +84,9 @@ flowchart TB
     }
     ```
 
-2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. Neither store contract lists the conversation types, so a new type changes neither. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. InboxV2 keeps its key packages outside any conversation and files them under a namespace of its own.
+2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. Neither store contract lists the conversation types, so a new type changes neither. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. Key packages belong to no conversation type. They live under a namespace of their own, `KeyPackages`, with the signer id as the instance, so no type may take that name.
 
-3. **A conversation addresses storage through a `ScopedKvStore` handed to it, never through the substrate.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Scopes are per operation: the entry point opens the transaction, the scope over it is built wherever the conversation's identity is already known, and a conversation receives a fresh one per call, so a write outside the open unit is unrepresentable. `ServiceContext` does not carry the substrate; another type's state is reachable only through a typed handle to it, such as `KeyPackages`.
+3. **A conversation addresses storage through a `ScopedKvStore` handed to it, never through the substrate.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Scopes are per operation: the entry point opens the transaction, the scope over it is built wherever the conversation's identity is already known, and a conversation receives a fresh one per call, so a write outside the open unit is unrepresentable. `ServiceContext` does not carry the substrate; state outside the conversation's scope is reachable only through a typed handle to it, such as `KeyPackages`.
 
     ```rust
     // core.rs, build_convo: the one site that loads a record as the conversation type it names
@@ -99,7 +99,7 @@ flowchart TB
             let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), convo_id);
             ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(cx, kv, convo_id.to_string())?))
         }
-        // GroupV2 and unknown types. de-mls cannot yet resume a GroupV2 conversation from its state.
+        // GroupV2, whose MLS state stays in memory, and unknown types.
         other => return Err(ChatError::UnsupportedConvoType(other.into())),
     };
     Ok(convo)
@@ -111,24 +111,22 @@ flowchart TB
     ```
 
     Conversation logic never composes a key inline; keys stay behind the type's accessors. Isolation runs in both directions and neither rests on a type shaping its keys correctly: a protocol cannot read its neighbour's state, and a conversation cannot read its sibling's.
-4. **Code shared between types is written once and constructed with the owner's scope.** A component several types reuse takes its `ScopedKvStore` at construction, so one implementation lands state in whichever scope owns the conversation. The MLS `StorageProvider` adapter is today's case: GroupV1 and GroupV2 groups get identical key shapes from the same code and still land in separate scopes. The conversation is the scope, so it is one handle to load through and one call to purge.
+4. **Code shared between types is written once and constructed with the owner's scope.** A component several types reuse takes its `ScopedKvStore` at construction, so one implementation lands state in whichever scope owns the conversation. The MLS `StorageProvider` adapter is today's case: GroupV1 and GroupV3 groups get identical key shapes from the same code and still land in separate scopes. GroupV2 keeps its MLS state in memory, outside this design. Its join copies the key package its Welcome names out of `KeyPackages`. The conversation is the scope, so it is one handle to load through and one call to purge.
 
     ```
-    (GroupV1, <convo_id>)   mls/tree, mls/context, mls/epoch/<epoch>/<leaf>/enc_keys
-    (GroupV2, <convo_id>)   mls/...                 same shapes, same code, separate scope
-                            config, peer_scores/<ident>
-    (InboxV2, <signer id>)  key_package/<hash_ref>  minted once, consumed on Welcome
+    (GroupV1, <convo_id>)       mls/tree, mls/context, mls/epoch/<epoch>/<leaf>/enc_keys
+    (GroupV3, <convo_id>)       mls/...                 same shapes, same code, separate scope
+    (KeyPackages, <signer id>)  key_package/<hash_ref>  minted once, consumed on Welcome
     ```
 
-    A cross-type entry stays single-copy with the type that mints it, offered to the rest as a service, never as a scope. Today that is the key package: InboxV2 mints it, a Welcome for a group of any type consumes it unless it is last resort, and `KeyPackages`, which InboxV2 builds on the open transaction over the scope it binds for its signer, is that service, where state a protocol owns outside any conversation lives.
+    A cross-type entry is stored once, outside every conversation's scope, and offered to the types as a service, never as a scope. Today that is the key package. InboxV2 mints it, and a Welcome for a group of any type consumes it unless it is last resort. `KeyPackages` is that service. It is built on the open transaction over the signer's scope in the `KeyPackages` namespace, so every handle for one signer sees the same key packages.
 
-    An adapter for a foreign trait that spans both takes each destination at construction and routes per method, not per instance:
+    An adapter for a foreign trait that spans both takes the destination an operation needs at construction and routes per method, not per instance:
 
     ```rust
     enum MlsAdapter<'a> {
-        Convo(ScopedKvStore<'a>),                  // a group operation, in this conversation's scope
-        KeyPackages(KeyPackages<'a>),              // before a conversation exists, the scope InboxV2 binds
-        Join(ScopedKvStore<'a>, KeyPackages<'a>),  // a join, which reads a key package and writes the group at once
+        Convo(ScopedKvStore<'a>),      // a group operation, in this conversation's scope
+        KeyPackages(KeyPackages<'a>),  // before a conversation exists, the signer's key packages
     }
     ```
 
@@ -147,7 +145,7 @@ flowchart TB
     self.publish()?;                                  // only now does a frame reach the wire
     ```
 
-    Conversations publish through a delivery service that holds every frame until the core releases it, so the order does not rest on each type remembering it. One transaction spans scopes, so a join that reads InboxV2's key package and writes the group into its own scope lands whole or not at all. The record in `ConversationStore` cannot join the transaction, so it is written after the commit and deleted before the scope: a crash in between leaves state no record lists, which a purge can sweep, never a record without state.
+    Conversations publish through a delivery service that holds every frame until the core releases it, so the order does not rest on each type remembering it. One transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all. The record in `ConversationStore` cannot join the transaction, so it is written after the commit and deleted before the scope: a crash in between leaves state no record lists, which a purge can sweep, never a record without state.
 
 6. **App features are the app's concern.** libchat persists the state it owns; whatever the app builds on top of the client, the app stores.
 
