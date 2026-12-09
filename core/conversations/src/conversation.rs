@@ -10,6 +10,7 @@ mod mls_utils;
 
 pub use crate::errors::ChatError;
 use crate::identity::{Signer, SignerKey, SignerRef};
+use crate::kv::ScopedKvStore;
 use crate::outcomes::ConvoOutcome;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::types::{ConvoMetadata, DebugData, DeliveryInfo};
@@ -43,6 +44,9 @@ pub(crate) fn frame_id(encoded: &[u8]) -> FrameId {
 }
 
 /// Behaviour shared by every conversation kind.
+///
+/// An operation that reads or writes conversation state takes the `kv` its state lives in, bound
+/// to this conversation's scope for that call alone.
 pub(crate) trait Convo<S: ExternalServices>:
     Identified + Typed + Debuggable + ConvoBase + Send
 {
@@ -50,6 +54,7 @@ pub(crate) trait Convo<S: ExternalServices>:
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<MessageId, ChatError>;
 
@@ -61,13 +66,18 @@ pub(crate) trait Convo<S: ExternalServices>:
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         enc: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError>;
 
     /// Advances any time-driven protocol work (de-mls consensus deadlines) and
     /// reports what it observed, mirroring [`Self::handle_frame`].
-    fn wakeup(&mut self, service_ctx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError>;
+    fn wakeup(
+        &mut self,
+        service_ctx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+    ) -> Result<ConvoOutcome, ChatError>;
 
     /// Takes the id the delivery service learned, after `publish` returned, for the payload
     /// that carried `message_id`.
@@ -89,6 +99,7 @@ pub(crate) trait Convo<S: ExternalServices>:
     fn handle_additional_payload(
         &mut self,
         _cx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         _tag: PayloadTag,
         _payload: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
@@ -135,6 +146,7 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     fn add_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signer: &[SignerKey],
     ) -> Result<(), ChatError>;
 
@@ -143,6 +155,7 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     fn remove_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signer: &[SignerRef],
     ) -> Result<(), ChatError>;
 
@@ -150,6 +163,7 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     fn request_readd(
         &mut self,
         _cx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         _next_answerer: bool,
     ) -> Result<usize, ChatError> {
         Err(ChatError::UnsupportedFunction(
@@ -163,6 +177,7 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
     fn force_readd(
         &mut self,
         _cx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         _signer: SignerRef,
     ) -> Result<(), ChatError> {
         Err(ChatError::UnsupportedFunction(

@@ -2,12 +2,13 @@
 //! other branch's external key; one member of that branch repairs it with
 //! `Remove(stale leaf) + Add(fresh KeyPackage)` and sends the Welcome.
 
+use crate::conversation::mls_storage::MlsAdapter;
+use crate::kv::ScopedKvStore;
 use std::collections::VecDeque;
 
 use openmls::group::{MlsGroup, StagedCommit};
 use openmls::key_packages::KeyPackage;
 use openmls::prelude::LeafNodeIndex;
-use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto;
 use prost::bytes::Bytes;
 use tracing::{debug, info, warn};
@@ -190,7 +191,7 @@ impl GroupV3Convo {
         };
 
         let ciphersuite = self.mls_group.ciphersuite();
-        let crypto = cx.mls_provider.crypto();
+        let crypto = cx.crypto.as_ref();
         let signed = sealed::sign_request(req, &self.convo_id, &to, &cx.mls_identity)
             .map_err(ChatError::generic)?;
         let payload = SealedPayload {
@@ -217,13 +218,14 @@ impl GroupV3Convo {
     pub(super) fn receive_sealed<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         msg: SealedMessage,
     ) -> Result<ConvoOutcome, ChatError> {
         let Some(key) = self.beacons.key_for(msg.epoch, &msg.epoch_id) else {
             debug!(convo = %self.convo_id, epoch = msg.epoch, "sealed to a state we do not hold");
             return Ok(self.default_outcome());
         };
-        let crypto = cx.mls_provider.crypto();
+        let crypto = cx.crypto.as_ref();
         let ciphersuite = self.mls_group.ciphersuite();
         let payload = match sealed::open(crypto, ciphersuite, &self.convo_id, key, &msg) {
             Ok(payload) => payload,
@@ -237,7 +239,7 @@ impl GroupV3Convo {
             Some(SealedKind::ReAdd(req))
                 if sealed::verify_request(crypto, &self.convo_id, &req, &msg) =>
             {
-                self.answer_readd(cx, req)
+                self.answer_readd(cx, kv, req)
             }
             Some(SealedKind::ReAdd(_)) => {
                 debug!(convo = %self.convo_id, "refused an unsigned re-add request");
@@ -250,6 +252,7 @@ impl GroupV3Convo {
     fn answer_readd<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         req: ReAddRequest,
     ) -> Result<ConvoOutcome, ChatError> {
         // Our own commit is in flight until it is finalized, and `readds` learns
@@ -279,7 +282,7 @@ impl GroupV3Convo {
             readds: &self.readds,
             beacons: &self.beacons,
         };
-        let crypto = cx.mls_provider.crypto();
+        let crypto = cx.crypto.as_ref();
         let verdict = judge(crypto, &self.convo_id, &req, &at);
         let stale = match verdict {
             Ok(stale) => stale,
@@ -298,7 +301,7 @@ impl GroupV3Convo {
             }
         };
 
-        self.readd(cx, stale, key_packages)?;
+        self.readd(cx, kv, stale, key_packages)?;
         info!(convo = %self.convo_id, %signer, "re-add committed; merged once finalized");
 
         // Signers change when the commit is finalized, which reports it.
@@ -321,6 +324,7 @@ impl GroupV3Convo {
     pub(super) fn force_readd<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         signer: &SignerKey,
     ) -> Result<(), ChatError> {
         let stale = self
@@ -330,7 +334,7 @@ impl GroupV3Convo {
             .ok_or_else(|| ChatError::generic("not a member"))?
             .index;
         let key_packages = fetch_key_packages(cx, std::iter::once(signer))?;
-        self.readd(cx, stale, key_packages)
+        self.readd(cx, kv, stale, key_packages)
     }
 
     /// `Remove` and `Add` in one commit, so the member is never out of the
@@ -338,6 +342,7 @@ impl GroupV3Convo {
     fn readd<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         stale: LeafNodeIndex,
         key_packages: Vec<KeyPackage>,
     ) -> Result<(), ChatError> {
@@ -346,21 +351,21 @@ impl GroupV3Convo {
             .commit_builder()
             .propose_removals([stale])
             .propose_adds(key_packages.iter().cloned())
-            .load_psks(cx.mls_provider.storage())
+            .load_psks(&MlsAdapter::Convo(kv))
             .map_err(ChatError::generic)?
             .build(
-                cx.mls_provider.rand(),
-                cx.mls_provider.crypto(),
+                cx.crypto.as_ref(),
+                cx.crypto.as_ref(),
                 &cx.mls_identity,
                 |_| true,
             )
             .map_err(ChatError::generic)?
-            .stage_commit(&cx.mls_provider)
+            .stage_commit(&cx.mls(MlsAdapter::Convo(kv)))
             .map_err(ChatError::generic)?;
         let (commit, welcome, _) = bundle.into_messages();
         let welcome = welcome.ok_or_else(|| ChatError::generic("a re-add produced no Welcome"))?;
 
-        let start = self.send_pending_commit(cx, commit)?;
+        let start = self.send_pending_commit(cx, kv, commit)?;
         // Welcomes are sent once the commit is finalized, as for any add.
         let invites = key_packages
             .iter()
@@ -380,6 +385,7 @@ impl GroupV3Convo {
 mod tests {
     use super::*;
     use crate::inbox_v2::MlsEphemeralPqProvider;
+    use openmls_traits::OpenMlsProvider as _;
 
     const ASKER: &[u8] = &[1; 32];
 

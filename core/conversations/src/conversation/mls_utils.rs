@@ -5,7 +5,6 @@ use openmls::{
     schedule::EpochAuthenticator,
     versions::ProtocolVersion,
 };
-use openmls_traits::OpenMlsProvider;
 use openmls_traits::types::HpkeKemType;
 use std::collections::HashSet;
 use std::fmt;
@@ -102,8 +101,7 @@ fn validate_keypackage<S: ExternalServices>(
     // Make sure that the lifetime is valid
     // Make sure that the init key and the encryption key are different
     // Make sure that the protocol version is valid
-    let key_package =
-        unchecked.validate(service_ctx.mls_provider.crypto(), ProtocolVersion::Mls10)?;
+    let key_package = unchecked.validate(service_ctx.crypto.as_ref(), ProtocolVersion::Mls10)?;
 
     // RUSTSEC-2026-0331: a short init_key panics libcrux-kem once openmls
     // encrypts the Welcome to it. Delete when libcrux-kem >= 0.0.10.

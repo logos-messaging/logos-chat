@@ -11,11 +11,15 @@ use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
 use tracing::debug;
 
-use crate::conversation::{ConversationIdRef, MessageId};
+use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
+use crate::conversation::{ConversationId, ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
-use crate::inbox_v2::MlsProvider;
+use crate::inbox_v2::invite_user;
+use crate::kv::ScopedKvStore;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
+use openmls_traits::crypto::OpenMlsCrypto;
+use openmls_traits::random::OpenMlsRand;
 
 use crate::types::{ConvoMetadata, DebugData};
 use crate::utils::{blake2b_hex, hash_size};
@@ -50,17 +54,38 @@ impl std::fmt::Debug for GroupV1Convo {
 }
 
 impl GroupV1Convo {
+    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
+    /// scope holding it can be bound first.
+    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
+        Self::convo_id_for(&GroupId::random(rand))
+    }
+
+    /// The conversation id an MLS group id spells.
+    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
+        hex::encode(group_id.as_slice())
+    }
+
+    /// The MLS group id a conversation id carries.
+    fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
+        let bytes = hex::decode(convo_id).map_err(ChatError::generic)?;
+        Ok(GroupId::from_slice(&bytes))
+    }
+
     // Create a new conversation with the creator as the only participant.
-    pub fn new<S: ExternalServices>(cx: &mut ServiceContext<S>) -> Result<Self, ChatError> {
+    pub fn new<S: ExternalServices>(
+        cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: ConversationId,
+    ) -> Result<Self, ChatError> {
         let config = Self::mls_create_config();
-        let mls_group = MlsGroup::new(
-            &cx.mls_provider,
+        let mls_group = MlsGroup::new_with_group_id(
+            &cx.mls(MlsAdapter::Convo(kv)),
             &cx.mls_identity,
             &config,
+            Self::group_id_for(&convo_id)?,
             cx.mls_identity.get_credential(),
         )
-        .unwrap();
-        let convo_id = hex::encode(mls_group.group_id().as_slice());
+        .map_err(ChatError::generic)?;
         Self::subscribe(&mut cx.ds, &convo_id)?;
 
         Ok(Self {
@@ -70,20 +95,35 @@ impl GroupV1Convo {
         })
     }
 
+    /// Decrypts a welcome far enough to name the group it admits us to. Only key packages are
+    /// read, so the group's own scope is not needed yet and can be bound from the id this returns.
+    pub fn process_welcome<S: ExternalServices>(
+        cx: &ServiceContext<S>,
+        key_packages: KeyPackages<'_>,
+        welcome: Welcome,
+    ) -> Result<ProcessedWelcome, ChatError> {
+        ProcessedWelcome::new_from_welcome(
+            &cx.mls(MlsAdapter::KeyPackages(key_packages)),
+            &Self::mls_join_config(),
+            welcome,
+        )
+        .map_err(ChatError::generic)
+    }
+
     // Constructs a new conversation upon receiving a MlsWelcome message.
     pub fn new_from_welcome<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
-        welcome: Welcome,
+        kv: ScopedKvStore<'_>,
+        processed: ProcessedWelcome,
     ) -> Result<Self, ChatError> {
-        let mls_group =
-            StagedWelcome::build_from_welcome(&cx.mls_provider, &Self::mls_join_config(), welcome)
-                .map_err(ChatError::generic)?
-                .build()
-                .map_err(ChatError::generic)?
-                .into_group(&cx.mls_provider)
-                .map_err(ChatError::generic)?;
+        let provider = cx.mls(MlsAdapter::Convo(kv));
+        let mls_group = processed
+            .into_staged_welcome(&provider, None)
+            .map_err(ChatError::generic)?
+            .into_group(&provider)
+            .map_err(ChatError::generic)?;
 
-        let convo_id = hex::encode(mls_group.group_id().as_slice());
+        let convo_id = Self::convo_id_for(mls_group.group_id());
         Self::subscribe(&mut cx.ds, &convo_id)?;
 
         Ok(Self {
@@ -95,10 +135,11 @@ impl GroupV1Convo {
 
     pub fn load<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
-        convo_id: String,
-        group_id: GroupId,
+        kv: ScopedKvStore<'_>,
+        convo_id: ConversationId,
     ) -> Result<Self, ChatError> {
-        let mls_group = MlsGroup::load(cx.mls_provider.storage(), &group_id)
+        let group_id = Self::group_id_for(&convo_id)?;
+        let mls_group = MlsGroup::load(&MlsAdapter::Convo(kv), &group_id)
             .map_err(ChatError::generic)?
             .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
 
@@ -156,7 +197,7 @@ impl GroupV1Convo {
     fn key_package_for_signer(
         &self,
         signer: SignerRef,
-        provider: &impl MlsProvider,
+        crypto: &impl OpenMlsCrypto,
         registry: &impl KeyPackageProvider,
         auth: &impl AuthService,
     ) -> Result<KeyPackage, ChatError> {
@@ -170,7 +211,7 @@ impl GroupV1Convo {
         };
 
         let key_package_in = KeyPackageIn::tls_deserialize(&mut keypkg_bytes.as_slice())?;
-        let keypkg = key_package_in.validate(provider.crypto(), ProtocolVersion::Mls10)?; //TODO: P3 - Hardcoded Protocol Version
+        let keypkg = key_package_in.validate(crypto, ProtocolVersion::Mls10)?; //TODO: P3 - Hardcoded Protocol Version
         // RUSTSEC-2026-0331: a short init_key panics libcrux-kem once openmls
         // encrypts the Welcome to it. Delete when libcrux-kem >= 0.0.10.
         super::mls_utils::check_hpke_public_key(keypkg.hpke_init_key().as_slice())?;
@@ -203,6 +244,7 @@ impl GroupV1Convo {
         &mut self,
         content: &[u8],
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
     ) -> Result<MessageId, ChatError> {
         let reliable = cx
             .causal
@@ -211,7 +253,7 @@ impl GroupV1Convo {
 
         let mls_message_out = self
             .mls_group
-            .create_message(&cx.mls_provider, &cx.mls_identity, &wire)
+            .create_message(&cx.mls(MlsAdapter::Convo(kv)), &cx.mls_identity, &wire)
             .map_err(ChatError::generic)?;
 
         let msg_bytes = mls_message_out.to_bytes()?;
@@ -277,14 +319,16 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
-        self.send_message(content, cx)
+        self.send_message(content, cx, kv)
     }
 
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         payload: &[u8],
         _delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -325,7 +369,7 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
 
         let processed = self
             .mls_group
-            .process_message(&cx.mls_provider, protocol_message)
+            .process_message(&cx.mls(MlsAdapter::Convo(kv)), protocol_message)
             .map_err(ChatError::generic)?;
 
         // Resolved before `into_content` consumes the message. An application
@@ -351,7 +395,7 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
             }
             ProcessedMessageContent::StagedCommitMessage(commit) => {
                 self.mls_group
-                    .merge_staged_commit(&cx.mls_provider, *commit)
+                    .merge_staged_commit(&cx.mls(MlsAdapter::Convo(kv)), *commit)
                     .map_err(ChatError::generic)?;
                 None
             }
@@ -366,7 +410,11 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         })
     }
 
-    fn wakeup(&mut self, _: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError> {
+    fn wakeup(
+        &mut self,
+        _: &mut ServiceContext<S>,
+        _: ScopedKvStore<'_>,
+    ) -> Result<ConvoOutcome, ChatError> {
         Ok(ConvoOutcome::empty(self.id().to_string()))
     }
 
@@ -390,6 +438,7 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
     fn add_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
         if members.len() > 50 {
@@ -431,7 +480,7 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
         for ident in &members {
             keypkgs.push(self.key_package_for_signer(
                 ident,
-                &cx.mls_provider,
+                cx.crypto.as_ref(),
                 &cx.registry,
                 &cx.auth,
             )?);
@@ -440,19 +489,19 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
         let (commit, welcome, _group_info) = self
             .mls_group
             .add_members(
-                &cx.mls_provider,
+                &cx.mls(MlsAdapter::Convo(kv)),
                 &cx.mls_identity,
                 keypkgs.iter().as_slice(),
             )
             .map_err(ChatError::generic)?;
 
         self.mls_group
-            .merge_pending_commit(&cx.mls_provider)
+            .merge_pending_commit(&cx.mls(MlsAdapter::Convo(kv)))
             .map_err(ChatError::generic)?;
 
         // TODO: (P3) Evaluate privacy/performance implications of an aggregated Welcome for multiple users
         for signer in members {
-            cx.mls_provider.invite_user(&mut cx.ds, signer, &welcome)?;
+            invite_user(&mut cx.ds, signer, &welcome)?;
         }
 
         self.send_payload(cx, commit.to_bytes()?)
@@ -463,6 +512,7 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
     fn remove_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         members: &[SignerRef],
     ) -> Result<(), ChatError> {
         // A signer id is the hex of the member's MLS signature key; MLS names a
@@ -487,11 +537,11 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
 
         let (commit, _welcome, _group_info) = self
             .mls_group
-            .remove_members(&cx.mls_provider, &cx.mls_identity, &leaves)
+            .remove_members(&cx.mls(MlsAdapter::Convo(kv)), &cx.mls_identity, &leaves)
             .map_err(ChatError::generic)?;
 
         self.mls_group
-            .merge_pending_commit(&cx.mls_provider)
+            .merge_pending_commit(&cx.mls(MlsAdapter::Convo(kv)))
             .map_err(ChatError::generic)?;
 
         // The commit was sealed at the pre-removal epoch, so the members it

@@ -1,8 +1,7 @@
 use de_mls::{ConversationError, mls_crypto::MlsError};
 use openmls::ciphersuite::signature::SignaturePublicKey;
-use openmls::group::{CreateMessageError, MergePendingCommitError};
+use openmls::group::CreateMessageError;
 use openmls::{framing::errors::MlsMessageError, prelude::tls_codec};
-use openmls_memory_storage::MemoryStorageError;
 pub use thiserror::Error;
 
 use crate::identity::AuthStatus;
@@ -46,8 +45,6 @@ pub enum ChatError {
     Delivery(String),
     #[error("mls error: {0}")]
     MlsError(#[from] MlsError),
-    #[error("mls merge commit: {0}")]
-    MlsMergeCommit(#[from] MergePendingCommitError<MemoryStorageError>),
     #[error("demls error: {0}")]
     DeMlsError(#[from] ConversationError),
     // Used when a core function is called with a convo_id which is unsupported
@@ -122,8 +119,6 @@ pub enum SendError {
     Delivery(String),
     #[error("mls message: {0}")]
     MlsMessageError(#[from] MlsMessageError),
-    #[error("mls merge commit: {0}")]
-    MlsMergeCommit(#[from] MergePendingCommitError<MemoryStorageError>),
     #[error("sds: {0}")]
     Sds(#[from] sds::Error),
 }

@@ -1,3 +1,5 @@
+use crate::conversation::mls_storage::MlsAdapter;
+use crate::kv::ScopedKvStore;
 use openmls::framing::MlsMessageOut;
 use sds::StartPoint;
 use tracing::warn;
@@ -18,10 +20,11 @@ impl GroupV3Convo {
     pub(super) fn send_frame<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let is_post = matches!(frame.payload, Some(GroupV3FrameType::Content(_)));
-        let message_id = self.encrypt_and_send(cx, frame)?;
+        let message_id = self.encrypt_and_send(cx, kv, frame)?;
 
         if is_post {
             trace::sent(self, &message_id);
@@ -32,10 +35,11 @@ impl GroupV3Convo {
     fn encrypt_and_send<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let mls_message = self.mls_group.create_message(
-            &cx.mls_provider,
+            &cx.mls(MlsAdapter::Convo(kv)),
             &cx.mls_identity,
             frame.encode().as_slice(),
         )?;
@@ -50,10 +54,11 @@ impl GroupV3Convo {
     pub(super) fn send_pending_commit<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
         commit_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
         self.send_mls_msg(cx, commit_msg)
-            .inspect_err(|_| self.discard_pending_commit(cx))
+            .inspect_err(|_| self.discard_pending_commit(kv))
     }
 
     fn send_mls_msg<S: ExternalServices>(

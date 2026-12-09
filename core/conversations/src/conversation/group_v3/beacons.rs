@@ -9,7 +9,6 @@ use std::time::Duration;
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use openmls::group::MlsGroup;
-use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::HpkePrivateKey;
 use prost::bytes::Bytes;
@@ -97,7 +96,7 @@ impl Beacons {
             warn!(convo = convo_id, error = %e, "no beacon this epoch");
         }
 
-        let crypto = cx.mls_provider.crypto();
+        let crypto = cx.crypto.as_ref();
         let keys: Vec<_> = group.members().map(|m| m.signature_key).collect();
         for bytes in std::mem::take(&mut self.ahead) {
             if let Some(external::Inbound::Beacon(beacon)) = external::admit_frame(&bytes) {
@@ -112,7 +111,7 @@ impl Beacons {
         group: &MlsGroup,
         convo_id: &str,
     ) -> Result<(), external::ExternalError> {
-        let keys = external::derive_external_keys(group, &cx.mls_provider)?;
+        let keys = external::derive_external_keys(group, cx.crypto.as_ref())?;
         let mut beacon = external::beacon_for_epoch(group, keys.public.into());
         self.hold(beacon.epoch, &beacon.epoch_id, keys.private);
         beacon.signature = external::sign_beacon(&beacon, convo_id, &cx.mls_identity)?;
@@ -597,6 +596,7 @@ mod tests {
         beacon, frame, id, leaf_key, provider, signed,
     };
     use crate::inbox_v2::MlsEphemeralPqProvider;
+    use openmls_traits::OpenMlsProvider as _;
 
     const NO_KEYS: [&[u8]; 0] = [];
 

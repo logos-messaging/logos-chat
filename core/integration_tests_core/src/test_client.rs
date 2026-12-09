@@ -1,7 +1,9 @@
 use crate::test_ident::{AcceptAllAuth, TestIdent};
 use libchat::test_support::MemStore;
 use libchat::{Clock, GroupV2Config};
-use libchat::{ConversationId, Core, IdentityProvider, PayloadOutcome};
+use libchat::{
+    ConversationId, Core, IdentityProvider, KvPair, KvTransaction, Namespace, PayloadOutcome,
+};
 use libchat::{ParticipantId, SignerKey};
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -163,6 +165,14 @@ impl TestClient {
     pub fn convo_count(&self) -> usize {
         self.list_all_conversations().map_or(0, |v| v.len())
     }
+
+    /// What this client stores in one scope.
+    pub fn stored(&self, namespace: &'static str, instance: &str) -> Vec<KvPair> {
+        let tx = KvTransaction::begin(self.store()).expect("no transaction is open");
+        tx.scope(Namespace::new(namespace), instance)
+            .scan_prefix(b"")
+            .expect("scan")
+    }
 }
 
 impl Deref for TestClient {
@@ -189,7 +199,10 @@ pub struct Observation {
 pub struct TestHarness<const N: usize> {
     addresses: HashMap<usize, SignerKey>,
     clients: Vec<TestClient>,
+    idents: Vec<TestIdent>,
     auth: AcceptAllAuth,
+    ds: LocalBroadcaster,
+    rs: EphemeralRegistry,
     wakeup_service: WS,
     cb: Box<OnMessageCallback>,
     // List of outcomes that were detected across all clients.
@@ -202,6 +215,7 @@ impl<const N: usize> TestHarness<N> {
         const { assert!(N <= 64, "TestHarness supports at most 64 clients") };
 
         let mut clients = vec![];
+        let mut idents = vec![];
         let mut addresses = HashMap::new();
 
         let ds = LocalBroadcaster::new();
@@ -216,17 +230,8 @@ impl<const N: usize> TestHarness<N> {
             addresses.insert(i, ident.signer_key().clone());
             auth.register(&ident);
             let account = ident.participant_id();
-            let mut core_client = ClientType::new_with_name(
-                ident,
-                auth.clone(),
-                ds.clone(),
-                rs.clone(),
-                wp,
-                MemStore::new(),
-            )
-            .unwrap();
-            core_client.set_clock(Clock::Mock(ws.clock()));
-            core_client.set_group_v2_config(fast_group_v2_config());
+            idents.push(ident.clone());
+            let core_client = open_core(ident, &auth, ds.clone(), &rs, wp, &ws, MemStore::new());
 
             let client = TestClient::init(core_client, account);
 
@@ -238,7 +243,10 @@ impl<const N: usize> TestHarness<N> {
         Self {
             addresses,
             clients,
+            idents,
             auth,
+            ds,
+            rs,
             wakeup_service: ws,
             cb: Box::new(cb),
             observed_outcomes: vec![],
@@ -247,6 +255,26 @@ impl<const N: usize> TestHarness<N> {
 
     pub fn client(&mut self, i: usize) -> &TestClient {
         &self.clients[i]
+    }
+
+    /// Restarts client `i` as an app restart would: the same identity over the same store, in a
+    /// new core that holds no conversations yet and hears nothing published before.
+    pub fn restart(&mut self, i: usize) {
+        let old = self.clients.remove(i);
+        let account = old.account();
+        let tolerate_inbound_errors = old.tolerate_inbound_errors;
+        let core_client = open_core(
+            self.idents[i].clone(),
+            &self.auth,
+            self.ds.new_consumer(),
+            &self.rs,
+            self.wakeup_service.new_provider(i),
+            &self.wakeup_service,
+            old.inner.into_store(),
+        );
+        let mut client = TestClient::init(core_client, account);
+        client.tolerate_inbound_errors = tolerate_inbound_errors;
+        self.clients.insert(i, client);
     }
 
     pub fn client_mut(&mut self, i: usize) -> &mut TestClient {
@@ -406,6 +434,23 @@ impl TestHarness<4> {
 /// Millisecond GroupV2 timers for virtual-time tests — the production
 /// defaults converge too slowly for the harness's step sizes.
 /// [`TestHarness::new`] installs them on every client.
+/// Opens a client's core over `store`, on the harness's shared services and clock.
+fn open_core(
+    ident: TestIdent,
+    auth: &AcceptAllAuth,
+    ds: LocalBroadcaster,
+    rs: &EphemeralRegistry,
+    wp: WP,
+    ws: &WS,
+    store: MemStore,
+) -> ClientType {
+    let mut core_client =
+        ClientType::new_with_name(ident, auth.clone(), ds, rs.clone(), wp, store).unwrap();
+    core_client.set_clock(Clock::Mock(ws.clock()));
+    core_client.set_group_v2_config(fast_group_v2_config());
+    core_client
+}
+
 pub fn fast_group_v2_config() -> GroupV2Config {
     GroupV2Config {
         voting_delay: Duration::from_millis(50),

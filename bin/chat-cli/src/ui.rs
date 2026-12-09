@@ -16,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
 };
 
-use logos_chat::{AuthService, ConversationStore, RegistrationService, Transport};
+use logos_chat::{AuthService, ConversationStore, KvStore, RegistrationService, Transport};
 
 use crate::app::ChatApp;
 
@@ -43,7 +43,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -66,7 +66,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     let title = match app.current_session() {
         Some(session) => {
@@ -109,7 +109,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     let remote_name = app
         .current_session()
@@ -208,7 +208,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     // Inner width: area minus borders (2).
     let inner_width = area.width.saturating_sub(2) as usize;
@@ -241,7 +241,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     let status = Paragraph::new(app.status.as_str())
         .style(Style::default().fg(Color::Gray))
@@ -257,7 +257,7 @@ where
     D: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + ConversationStore + Send + 'static,
 {
     // Poll for events with a short timeout to allow checking incoming messages
     if event::poll(std::time::Duration::from_millis(100))?

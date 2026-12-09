@@ -25,8 +25,12 @@ use de_mls::{
 use hashgraph_like_consensus::signing::EthereumConsensusSigner;
 use openmls::extensions::{Extension, Extensions, UnknownExtension};
 use openmls::group::MlsGroupCreateConfig;
-use openmls::prelude::tls_codec::Deserialize as _;
-use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion};
+use openmls::prelude::tls_codec::{Deserialize as _, DeserializeBytes as _};
+use openmls::prelude::{
+    KeyPackageBundle, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider as _,
+    ProtocolVersion,
+};
+use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,8 +39,10 @@ use tracing::field::{Empty, display};
 use tracing::{Span, info, instrument};
 
 use crate::IdentityProvider;
+use crate::conversation::mls_storage::KeyPackages;
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::{ConversationIdRef, ExternalServices, MessageId, ServiceContext};
+use crate::kv::ScopedKvStore;
 use crate::{
     ConvoOutcome, DeliveryInfo, DeliveryService, Observation, RegistrationService,
     conversation::{ChatError, Convo, ConvoBase, Debuggable, GroupConvo, Identified, Typed},
@@ -241,8 +247,10 @@ impl GroupV2Convo {
     #[instrument(name = "groupv2.new_from_welcome", skip_all, fields(user_id = %service_ctx.mls_identity.display_name(), signer = %Short(service_ctx.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
         service_ctx: &mut ServiceContext<S>,
+        key_packages: KeyPackages<'_>,
         welcome: &MemberWelcome,
     ) -> Result<Self, ChatError> {
+        Self::copy_key_package(service_ctx, key_packages, &welcome.welcome_bytes)?;
         let Some(conv) = Conversation::join(
             &service_ctx.mls_provider,
             &service_ctx.mls_identity,
@@ -274,6 +282,37 @@ impl GroupV2Convo {
         convo.after_op(service_ctx, None)?; // flush join broadcast + schedule wakeup
 
         Ok(convo)
+    }
+
+    /// Copies the key package a welcome names from the store into GroupV2's in-memory MLS state,
+    /// where de-mls looks for it. A welcome naming none of ours copies nothing, and the join then
+    /// reports it.
+    fn copy_key_package<S: ExternalServices>(
+        service_ctx: &ServiceContext<S>,
+        key_packages: KeyPackages<'_>,
+        welcome_bytes: &[u8],
+    ) -> Result<(), ChatError> {
+        let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(welcome_bytes)?;
+        let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
+            return Err(ChatError::ProtocolExpectation(
+                "something else",
+                "Welcome".into(),
+            ));
+        };
+        for secrets in welcome.secrets() {
+            let hash_ref = secrets.new_member();
+            if let Some(bundle) = key_packages
+                .get::<KeyPackageBundle>(&hash_ref)
+                .map_err(ChatError::generic)?
+            {
+                service_ctx
+                    .mls_provider
+                    .storage()
+                    .write_key_package(&hash_ref, &bundle)
+                    .map_err(ChatError::generic)?;
+            }
+        }
+        Ok(())
     }
 
     fn delivery_address_from_id(convo_id: &str) -> String {
@@ -376,6 +415,7 @@ where
     fn send_content(
         &mut self,
         service_ctx: &mut super::ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
         let reliable = service_ctx.causal.on_send(
@@ -399,6 +439,7 @@ where
     fn handle_payload(
         &mut self,
         service_ctx: &mut super::ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         payload: &[u8],
         _delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -439,7 +480,11 @@ where
     }
 
     #[instrument(name = "groupv2.wakeup", skip_all, fields(user_id = %ctx.mls_identity.display_name(), signer = %Short(ctx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = trace::epoch(self)))]
-    fn wakeup(&mut self, ctx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError> {
+    fn wakeup(
+        &mut self,
+        ctx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
+    ) -> Result<ConvoOutcome, ChatError> {
         info!(convo = %self.convo_id, "Wakeup");
 
         let own_epoch = trace::own_epoch(self, ctx.mls_identity.signer_key());
@@ -473,6 +518,7 @@ where
     fn add_signer(
         &mut self,
         service_ctx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
         // Fetch every signer's key package + joiner credential up front (deduped),
@@ -540,6 +586,7 @@ where
     fn remove_signer(
         &mut self,
         service_ctx: &mut ServiceContext<S>,
+        _kv: ScopedKvStore<'_>,
         members: &[SignerRef],
     ) -> Result<(), ChatError> {
         if let Some(me) = self.own_signer()
