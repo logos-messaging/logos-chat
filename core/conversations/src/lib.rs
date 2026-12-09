@@ -41,8 +41,8 @@ pub use service_traits::{
     AuthResult, AuthService, DeliveryService, IdentityProvider, RegistrationService, WakeupService,
 };
 pub use storage::{
-    ConversationKind, ConversationMeta, ConversationStore, IdentityStore, KvPair, KvStore, KvTx,
-    Namespace, Scope, StorageError, StoredInstallation,
+    ConversationMeta, ConversationStore, IdentityStore, KvPair, KvStore, KvTx, Namespace, Scope,
+    StorageError, StoredInstallation,
 };
 pub use types::{
     AddressedEnvelope, ConvoMetadata, DebugData, DeliveryInfo, DeliveryMsgId, PublishReceipt,
