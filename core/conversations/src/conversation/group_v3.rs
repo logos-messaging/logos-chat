@@ -42,7 +42,7 @@ use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
 use crate::AddressedEnvelope;
-use crate::conversation::mls_groups::{HasMlsConvo, create_group, group_join_config};
+use crate::conversation::mls_groups::{self, create_group, group_join_config};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{
@@ -52,8 +52,8 @@ use crate::conversation::{
 use crate::service_context::ServiceContext;
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
-    ChatError, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService, ExternalServices,
-    IdentityProvider, Observation, SignerKey, WakeupService,
+    ChatError, ConvoMetadata, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService,
+    ExternalServices, IdentityProvider, Observation, Signer, SignerKey, WakeupService,
 };
 
 use super::mls_utils::{fetch_key_packages, member_diff, unique};
@@ -635,7 +635,7 @@ impl Typed for GroupV3Convo {
 
 impl Debuggable for GroupV3Convo {
     fn debug_data(&self) -> DebugData {
-        let group = self.mls_group();
+        let group = &self.mls_group;
         DebugData::from_iter([
             ("epoch".to_owned(), group.epoch().as_u64().into()),
             (
@@ -650,8 +650,20 @@ impl Debuggable for GroupV3Convo {
     }
 }
 
-impl HasMlsConvo for GroupV3Convo {
-    fn mls_group(&self) -> &MlsGroup {
-        &self.mls_group
+impl ConvoBase for GroupV3Convo {
+    fn signers(&self) -> Result<Vec<Signer>, ChatError> {
+        mls_groups::signers(&self.mls_group)
+    }
+
+    fn pending_signers(&self) -> Result<Vec<Signer>, ChatError> {
+        mls_groups::pending_signers(&self.mls_group)
+    }
+
+    fn can_send(&self) -> bool {
+        mls_groups::can_send(&self.mls_group)
+    }
+
+    fn metadata(&self) -> Option<ConvoMetadata> {
+        mls_groups::metadata(&self.mls_group)
     }
 }
