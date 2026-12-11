@@ -1,7 +1,7 @@
 use crate::causal_history::{CausalHistoryStore, DeliveryAck, MissingMessage};
 use crate::conversation::{
-    ConversationIdRef, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo, GroupV3Convo,
-    Identified, MessageId, PayloadTag, SyncState,
+    ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
+    GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag, SyncState,
 };
 use crate::identity::{AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef};
 use crate::service_context::{ExternalServices, ServiceContext};
@@ -802,6 +802,15 @@ impl<S: ExternalServices> Typed for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.type_name(),
             ConvoTypeOwned::Direct(convo) => convo.type_name(),
+        }
+    }
+}
+
+impl<S: ExternalServices> HasStatus for ConvoTypeOwned<S> {
+    fn status(&self) -> ConvoStatus {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.status(),
+            ConvoTypeOwned::Direct(convo) => convo.status(),
         }
     }
 }

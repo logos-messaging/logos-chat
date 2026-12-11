@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use crate::conversation::ConvoStatus;
+
 use super::beacons::Beacons;
 use super::external::Branch;
 
@@ -25,6 +27,19 @@ pub enum SyncState {
     /// have not come back to our branch. Which side is repaired is for the
     /// re-add to decide.
     Forked { at_or_before: u64 },
+}
+
+impl SyncState {
+    /// What the app is told.
+    pub(crate) fn status(&self) -> ConvoStatus {
+        match self {
+            SyncState::Unknown | SyncState::Synced | SyncState::Suspect { .. } => {
+                ConvoStatus::Healthy
+            }
+            SyncState::Lagging { .. } => ConvoStatus::Paused,
+            SyncState::Forked { .. } => ConvoStatus::NeedsRepair,
+        }
+    }
 }
 
 /// The branches that left ours, and what that makes us.

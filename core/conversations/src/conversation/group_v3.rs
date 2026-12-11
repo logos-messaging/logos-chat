@@ -46,8 +46,8 @@ use crate::conversation::mls_groups::{HasMlsConvo, create_group, group_join_conf
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{
-    ConversationId, ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, Identified,
-    PayloadTag, Typed,
+    ConversationId, ConversationIdRef, Convo, ConvoBase, ConvoStatus, Debuggable, GroupConvo,
+    HasStatus, Identified, PayloadTag, Typed,
 };
 use crate::service_context::ServiceContext;
 use crate::utils::{blake2b_hex, hash_size};
@@ -630,6 +630,12 @@ impl GroupV3Convo {
 impl Typed for GroupV3Convo {
     fn type_name(&self) -> &'static str {
         Self::TYPE_NAME
+    }
+}
+
+impl HasStatus for GroupV3Convo {
+    fn status(&self) -> ConvoStatus {
+        self.sync.state().status()
     }
 }
 
