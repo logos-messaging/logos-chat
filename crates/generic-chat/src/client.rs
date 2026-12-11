@@ -5,9 +5,10 @@ use std::thread::{self, JoinHandle};
 use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use libchat::{
-    AuthService, ConversationId, ConversationStore, ConvoMetadata, ConvoOutcome, Core, DeliveryAck,
-    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, MessageId, MissingMessage,
-    Observation, ParticipantId, PayloadOutcome, PublishReceipt, RegistrationService, SyncState,
+    AuthService, ConversationId, ConversationStore, ConvoMetadata, ConvoOutcome, ConvoStatus, Core,
+    DeliveryAck, DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, MessageId,
+    MissingMessage, Observation, ParticipantId, PayloadOutcome, PublishReceipt,
+    RegistrationService,
 };
 use logos_account::AccountAddr;
 use parking_lot::Mutex;
@@ -266,17 +267,13 @@ where
             .map_err(Into::into)
     }
 
-    /// Whether this member is in sync with the group, behind, or forked off it.
-    /// Only a GroupV3 conversation detects forks; others are `Unknown`.
-    pub fn group_sync_state(&self, convo_id: &str) -> Result<SyncState, ClientError> {
-        self.core
-            .lock()
-            .group_sync_state(convo_id)
-            .map_err(Into::into)
+    /// How the conversation is doing: healthy, catching up, or in need of a re-add.
+    pub fn conversation_status(&self, convo_id: &str) -> Result<ConvoStatus, ClientError> {
+        self.core.lock().convo_status(convo_id).map_err(Into::into)
     }
 
     /// Ask a forked group to re-add this member, typically on
-    /// [`Event::GroupSyncChanged`] with [`SyncState::Forked`]. Returns how many
+    /// [`Event::ConversationStatusChanged`] with [`ConvoStatus::NeedsRepair`]. Returns how many
     /// requests went out: 0 when no other branch outranks ours.
     /// [`Event::ConversationRejoined`] follows once the re-add lands.
     pub fn request_readd(&mut self, convo_id: &str) -> Result<usize, ClientError> {
@@ -617,9 +614,9 @@ fn observation_event(convo_id: &Arc<str>, observation: Observation) -> Option<Ev
         }),
         #[cfg(not(feature = "debug-data"))]
         Observation::Debug(_) => None,
-        Observation::SyncChanged(state) => Some(Event::GroupSyncChanged {
+        Observation::StatusChanged(status) => Some(Event::ConversationStatusChanged {
             convo_id: Arc::clone(convo_id),
-            state,
+            status,
         }),
         Observation::Rejoined => Some(Event::ConversationRejoined {
             convo_id: Arc::clone(convo_id),

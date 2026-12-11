@@ -63,7 +63,7 @@ use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
 use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
-pub use self::sync_state::SyncState;
+use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
 
 // Type Aliases
@@ -105,8 +105,8 @@ pub struct GroupV3Convo {
     /// Our last re-add request's attempt; it picks the answerer.
     readd_attempt: u32,
     sync: SyncTracker,
-    /// The sync state last reported to the app.
-    reported_sync: SyncState,
+    /// The convo status last reported to the app.
+    reported_status: ConvoStatus,
     epoch_data: EpochData,
     later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
     debug_data: DebugState,
@@ -271,7 +271,7 @@ impl GroupV3Convo {
             readds: VecDeque::new(),
             readd_attempt: 0,
             sync: SyncTracker::default(),
-            reported_sync: SyncState::Unknown,
+            reported_status: ConvoStatus::Paused,
             later_epoch_msgs: Vec::with_capacity(MAX_LATER_EPOCH_MSGS),
             debug_data: DebugState::default(),
         })
@@ -388,13 +388,14 @@ impl GroupV3Convo {
         ConvoOutcome::empty(self.convo_id.clone())
     }
 
-    /// Reports the sync state once it differs from what the app last heard.
-    fn report_sync(&mut self, outcome: &mut ConvoOutcome) {
-        if self.sync.state() != &self.reported_sync {
-            self.reported_sync = self.sync.state().clone();
+    /// Reports the status once it differs from what the app last heard.
+    fn report_status(&mut self, outcome: &mut ConvoOutcome) {
+        let status = self.sync.state().status();
+        if status != self.reported_status {
+            self.reported_status = status;
             outcome
                 .observations
-                .push(Observation::SyncChanged(self.reported_sync.clone()));
+                .push(Observation::StatusChanged(status));
         }
     }
 }
@@ -516,10 +517,6 @@ where
     ) -> Result<(), ChatError> {
         GroupV3Convo::force_readd(self, cx, signer)
     }
-
-    fn sync_state(&self) -> SyncState {
-        self.sync.state().clone()
-    }
 }
 
 impl<S> Convo<S> for GroupV3Convo
@@ -551,7 +548,7 @@ where
             observations,
             ..self.default_outcome()
         };
-        self.report_sync(&mut outcome);
+        self.report_status(&mut outcome);
         Ok(outcome)
     }
 
@@ -583,7 +580,7 @@ where
             observations,
             ..self.default_outcome()
         };
-        self.report_sync(&mut outcome);
+        self.report_status(&mut outcome);
         Ok(outcome)
     }
 
@@ -609,7 +606,7 @@ where
         match tag {
             RECOVERY => {
                 let mut outcome = self.receive_external(cx, payload)?;
-                self.report_sync(&mut outcome);
+                self.report_status(&mut outcome);
                 Ok(outcome)
             }
             _ => Err(ChatError::generic("unknown payload tag")),

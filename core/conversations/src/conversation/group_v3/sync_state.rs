@@ -13,7 +13,7 @@ const RIVALS_RETAINED: usize = 8;
 /// Where this member stands relative to the group, as far as the evidence goes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
-pub enum SyncState {
+pub(crate) enum SyncState {
     #[default]
     Unknown,
     /// A peer holds the same state at our epoch.
