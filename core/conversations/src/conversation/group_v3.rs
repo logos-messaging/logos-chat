@@ -232,10 +232,36 @@ impl GroupV3Convo {
             return Ok(None);
         }
 
-        let (commit_msg, welcome, _) = self
+        // `add_members`, built by hand so the Welcome's GroupInfo can carry extensions. The builder
+        // skips `add_members`' state check, and would replace a pending commit.
+        if self.mls_group.pending_commit().is_some() {
+            return Err(ChatError::generic(
+                "cannot add members: a commit is pending",
+            ));
+        }
+        if !self.mls_group.is_active() {
+            return Err(ChatError::generic(
+                "cannot add members: not a member of this group",
+            ));
+        }
+        let bundle = self
             .mls_group
-            .add_members(&cx.mls_provider, &cx.mls_identity, key_packages.as_slice())
+            .commit_builder()
+            .propose_adds(key_packages.iter().cloned())
+            .force_self_update(true)
+            .load_psks(cx.mls_provider.storage())
+            .map_err(ChatError::generic)?
+            .build(
+                cx.mls_provider.rand(),
+                cx.mls_provider.crypto(),
+                &cx.mls_identity,
+                |_| true,
+            )
+            .map_err(ChatError::generic)?
+            .stage_commit(&cx.mls_provider)
             .map_err(ChatError::generic)?;
+        let (commit_msg, welcome, _) = bundle.into_messages();
+        let welcome = welcome.ok_or_else(|| ChatError::generic("an add produced no Welcome"))?;
 
         // Commit sent prior to deferring, as the `StartPoint` must be known prior to creating invites
         let commit = self.send_pending_commit(cx, commit_msg)?;
