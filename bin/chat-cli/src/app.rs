@@ -6,8 +6,8 @@ use anyhow::Result;
 use arboard::Clipboard;
 use crossbeam_channel::Receiver;
 use logos_chat::{
-    AccountAddr, AuthService, ChatClient, ConversationClass, ConversationStore, Event,
-    GroupMetadata, RegistrationService, SyncState, Transport,
+    AccountAddr, AuthService, ChatClient, ConversationClass, ConversationStore, ConvoStatus, Event,
+    GroupMetadata, RegistrationService, Transport,
 };
 use message_types::ContentId;
 use serde::{Deserialize, Serialize};
@@ -25,18 +25,13 @@ fn snippet_of(body: &str) -> String {
     }
 }
 
-/// A group's sync state, for `/sync` and the status line.
-fn describe_sync(state: &SyncState) -> String {
-    match state {
-        SyncState::Synced => "in sync".into(),
-        SyncState::Lagging { peer_epoch } => format!("behind: a peer is at epoch {peer_epoch}"),
-        SyncState::Suspect { epoch } => {
-            format!("possibly forked: a commit for epoch {epoch} did not apply")
-        }
-        SyncState::Forked { at_or_before } => {
-            format!("forked at or before epoch {at_or_before}; /readd to rejoin")
-        }
-        _ => "unknown: no peer beacon heard yet".into(),
+/// A conversation's status, for `/sync` and the status line.
+fn describe_status(status: ConvoStatus) -> &'static str {
+    match status {
+        ConvoStatus::Healthy => "healthy",
+        ConvoStatus::Paused => "synchronizing: behind the group",
+        ConvoStatus::NeedsRepair => "forked; /readd to rejoin",
+        _ => "in an unknown state",
     }
 }
 
@@ -398,14 +393,17 @@ where
                     self.is_active = self.client.can_send(&chat_id);
                 }
             }
-            Event::GroupSyncChanged { convo_id, state } => {
+            Event::ConversationStatusChanged { convo_id, status } => {
                 let Some(session) = self.state.chats.get(convo_id.as_ref()) else {
                     return;
                 };
                 // Only a fork needs the user; the rest is for /sync.
-                if matches!(state, SyncState::Forked { .. }) {
-                    self.status =
-                        format!("'{}' is {}.", session.display_name(), describe_sync(&state));
+                if status == ConvoStatus::NeedsRepair {
+                    self.status = format!(
+                        "'{}' is {}.",
+                        session.display_name(),
+                        describe_status(status)
+                    );
                 }
             }
             Event::ConversationRejoined { convo_id } => {
@@ -680,11 +678,11 @@ where
                     .active_chat
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("No active conversation."))?;
-                let state = self
+                let status = self
                     .client
-                    .group_sync_state(&chat_id)
+                    .conversation_status(&chat_id)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let msg = format!("Sync: {}", describe_sync(&state));
+                let msg = format!("Sync: {}", describe_status(status));
                 self.add_system_message(&msg);
                 Ok(Some(msg))
             }

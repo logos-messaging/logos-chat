@@ -17,9 +17,9 @@ use crate::utils::{blake2b_hex, hash_size};
 pub use direct::convo_types::*;
 pub use group_v1::GroupV1Convo;
 pub use group_v2::{GroupV2Convo, GroupV2Frame, GroupV2Payload};
+pub use group_v3::GroupV3Convo;
 #[cfg(any(test, feature = "test-support"))]
 pub use group_v3::inspect as group_v3_wire;
-pub use group_v3::{GroupV3Convo, SyncState};
 
 pub type ConversationId = String;
 pub type ConversationIdRef<'a> = &'a str;
@@ -44,7 +44,7 @@ pub(crate) fn frame_id(encoded: &[u8]) -> FrameId {
 
 /// Behaviour shared by every conversation kind.
 pub(crate) trait Convo<S: ExternalServices>:
-    Identified + Typed + Debuggable + ConvoBase + Send
+    Identified + Typed + Debuggable + HasStatus + ConvoBase + Send
 {
     /// Encrypt and publish `content`, returning the id assigned to it.
     fn send_content(
@@ -170,11 +170,6 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
             "Re-add".into(),
         ))
     }
-
-    /// Only GroupV3 detects forks.
-    fn sync_state(&self) -> SyncState {
-        SyncState::Unknown
-    }
 }
 
 pub(crate) trait Identified {
@@ -184,6 +179,31 @@ pub(crate) trait Identified {
 pub(crate) trait Typed {
     /// Never changes once released. Stored conversations name their type with it.
     fn type_name(&self) -> &'static str;
+}
+
+/// How a conversation is doing, as an app needs to know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ConvoStatus {
+    /// No known problem.
+    #[default]
+    Healthy,
+    /// The conversation temporarily is not available for making changes. This could
+    /// be due to a network sync, or other protocol requirement.
+    Paused,
+    /// The protocol can't bring the conversation into a healthy state. It needs to be
+    /// repaired before it can be used again.
+    NeedsRepair,
+    /// The conversation has ended. It cannot be repaired, and will not return to
+    /// a Healthy status
+    Closed,
+}
+
+pub(crate) trait HasStatus {
+    /// Default implementation assumes healthy.
+    fn status(&self) -> ConvoStatus {
+        ConvoStatus::Healthy
+    }
 }
 
 pub(crate) trait Debuggable {

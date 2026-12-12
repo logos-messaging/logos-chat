@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use integration_tests_core::TestHarness;
 use libchat::test_support::group_v3_wire;
-use libchat::{DebugData, SyncState};
+use libchat::{ConvoStatus, DebugData};
 
 const SARO: usize = 0;
 const RAYA: usize = 1;
@@ -78,9 +78,28 @@ fn both_sides_of_a_fork_see_it() {
     let (mut h, convo) = group_of_saro_and_raya();
     fork(&mut h, &convo, nothing);
 
-    let forked = SyncState::Forked { at_or_before: 2 };
-    assert_eq!(h.saro().group_sync_state(&convo).unwrap(), forked);
-    assert_eq!(h.raya().group_sync_state(&convo).unwrap(), forked);
+    let forked = ConvoStatus::NeedsRepair;
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), forked);
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), forked);
+}
+
+/// Raya's status through a fork and its repair.
+#[test]
+fn status_follows_a_fork_and_its_repair() {
+    let (mut h, convo) = group_of_saro_and_raya();
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
+
+    fork(&mut h, &convo, nothing);
+    assert_eq!(
+        h.raya().convo_status(&convo).unwrap(),
+        ConvoStatus::NeedsRepair
+    );
+
+    assert_eq!(h.raya().group_request_readd(&convo).unwrap(), 1);
+    settle(&mut h);
+    h.saro().send_content(&convo, b"welcome back").unwrap();
+    h.process_until(|h| h.raya().check(&convo, b"welcome back"));
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
 /// Raya's branch, and Pax on it, sign epoch 2 while Saro is still in epoch 1.
@@ -102,8 +121,8 @@ fn a_rival_heard_before_our_own_commit_lands_is_a_fork() {
     h.saro().group_add_participants(&convo, &pax).unwrap();
     settle(&mut h);
 
-    let forked = SyncState::Forked { at_or_before: 2 };
-    assert_eq!(h.saro().group_sync_state(&convo).unwrap(), forked);
+    let forked = ConvoStatus::NeedsRepair;
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), forked);
 }
 
 /// Saro stays `Forked` through Pax's beacons, and clears only once Raya is
@@ -119,10 +138,7 @@ fn the_side_that_stays_clears_once_the_other_is_readded() {
     h.process_until(|h| h.raya().check(&convo, b"welcome back"));
     settle(&mut h);
 
-    assert_eq!(
-        h.saro().group_sync_state(&convo).unwrap(),
-        SyncState::Synced
-    );
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
 /// Saro removes Raya instead of re-adding her: nobody is left on Raya's
@@ -136,10 +152,10 @@ fn removing_the_forked_member_ends_the_fork() {
     h.saro().group_remove_participants(&convo, &raya).unwrap();
     settle(&mut h);
 
-    assert!(!matches!(
-        h.saro().group_sync_state(&convo).unwrap(),
-        SyncState::Forked { .. }
-    ));
+    assert_ne!(
+        h.saro().convo_status(&convo).unwrap(),
+        ConvoStatus::NeedsRepair
+    );
 }
 
 /// No beacons, so only Saro's next commit says something is wrong.
@@ -147,19 +163,13 @@ fn removing_the_forked_member_ends_the_fork() {
 fn a_commit_on_the_other_branch_is_only_a_suspicion() {
     let (mut h, convo) = group_of_saro_and_raya();
     fork(&mut h, &convo, group_v3_wire::is_beacon);
-    assert_eq!(
-        h.raya().group_sync_state(&convo).unwrap(),
-        SyncState::Unknown
-    );
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 
     let mira = [h.mira().account()];
     h.saro().group_add_participants(&convo, &mira).unwrap();
     h.process(Duration::from_secs(1));
 
-    assert_eq!(
-        h.raya().group_sync_state(&convo).unwrap(),
-        SyncState::Suspect { epoch: 2 }
-    );
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
 /// Each side of a fork reaches epoch 2 on its own commit, so the two share the
@@ -191,14 +201,8 @@ fn a_healthy_group_is_synced() {
     h.process_until(|h| h.pax().convo_count() == 1);
     settle(&mut h);
 
-    assert_eq!(
-        h.saro().group_sync_state(&convo).unwrap(),
-        SyncState::Synced
-    );
-    assert_eq!(
-        h.raya().group_sync_state(&convo).unwrap(),
-        SyncState::Synced
-    );
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
 /// Raya learns Saro's state from the header of Saro's first message.
