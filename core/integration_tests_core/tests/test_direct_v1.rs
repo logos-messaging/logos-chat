@@ -77,8 +77,8 @@ fn replayed_invite_is_rejected() {
     harness.process_until(|h| h.raya().check(&convo_id, MSG));
 }
 
-/// Raya restarts, and her store catch-up hands her the invite again. Her new core lists the
-/// conversation only by its record, and the copy is rejected without touching what she stores.
+/// Raya restarts, and her store catch-up hands her the invite again. Her new core holds the
+/// conversation it loaded from the store, and the copy is rejected without touching what she stores.
 #[test]
 fn an_invite_replayed_after_a_restart_is_rejected() {
     const RAYA: usize = 1;
@@ -142,6 +142,71 @@ fn a_conversation_is_listed_and_loaded_after_a_restart() {
         .send_content(&convo_id, MSG)
         .expect("raya sends from what she stored");
     harness.process_until(|h| h.saro().check(&convo_id, MSG));
+}
+
+/// Raya restarts. Her new core loads the conversation when it opens, so she hears Saro without
+/// sending first.
+#[test]
+fn a_restarted_member_hears_the_conversation_without_sending_first() {
+    const RAYA: usize = 1;
+    const MSG: &[u8] = b"after the restart";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    let (invite, info) = harness.raya().ds().poll().expect("invite for raya");
+    harness
+        .raya()
+        .handle_payload(&invite, Some(&info))
+        .expect("raya joins");
+    harness.restart(RAYA);
+
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+}
+
+/// Saro restarts. The conversation he created has a record, so his new core loads it.
+#[test]
+fn the_creator_keeps_the_conversation_across_a_restart() {
+    const SARO: usize = 0;
+    const FROM_RAYA: &[u8] = b"from raya";
+    const FROM_SARO: &[u8] = b"from saro";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    let (invite, info) = harness.raya().ds().poll().expect("invite for raya");
+    harness
+        .raya()
+        .handle_payload(&invite, Some(&info))
+        .expect("raya joins");
+    harness.restart(SARO);
+
+    assert_eq!(
+        harness.saro().list_all_conversations().unwrap(),
+        vec![convo_id.clone()]
+    );
+    harness
+        .raya()
+        .send_content(&convo_id, FROM_RAYA)
+        .expect("raya send");
+    harness.process_until(|h| h.saro().check(&convo_id, FROM_RAYA));
+    harness
+        .saro()
+        .send_content(&convo_id, FROM_SARO)
+        .expect("saro sends from what he stored");
+    harness.process_until(|h| h.raya().check(&convo_id, FROM_SARO));
 }
 
 #[test]

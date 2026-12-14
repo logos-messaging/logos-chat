@@ -258,7 +258,7 @@ impl<const N: usize> TestHarness<N> {
     }
 
     /// Restarts client `i` as an app restart would: the same identity over the same store, in a
-    /// new core that holds no conversations yet and hears nothing published before.
+    /// new core that holds what it loads from the store and hears nothing published before.
     pub fn restart(&mut self, i: usize) {
         let old = self.clients.remove(i);
         let account = old.account();

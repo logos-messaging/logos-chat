@@ -27,6 +27,12 @@ impl DirectV1Convo {
         let inner_group = DelegateGroup::create(cx, members)?;
         Ok(Self { inner_group })
     }
+
+    pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
+        Ok(Self {
+            inner_group: DelegateGroup::load(cx)?,
+        })
+    }
 }
 
 impl Identified for DirectV1Convo {
