@@ -1,5 +1,5 @@
 use integration_tests_core::TestHarness;
-use libchat::{ChatError, ConvoOutcome, Observation, PayloadOutcome};
+use libchat::{ChatError, ConvoOutcome, KvTransaction, Namespace, Observation, PayloadOutcome};
 use std::time::Duration;
 
 #[test]
@@ -58,6 +58,103 @@ fn create_group() {
 
     assert!(!harness.pax().check(&convo_id, M_R1));
     assert!(!harness.pax().check(&convo_id, M_P1));
+}
+
+/// Saro's store refuses the commit of his add. His core reloads the group from the store, so his
+/// next message is at the epoch Raya is at. Nothing the add made went out: Raya counts no new
+/// signer, and Pax got no welcome.
+#[test]
+fn a_failed_add_leaves_the_group_as_the_store_has_it() {
+    const MSG: &[u8] = b"after the dropped add";
+
+    let mut harness = TestHarness::<3>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let pax_account = harness.pax().account();
+
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v1(&[raya_account])
+        .expect("saro create group");
+    harness.process_until(|h| h.raya().list_all_conversations().unwrap().len() == 1);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax_account])
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+    assert_eq!(harness.raya().group_signers(&convo_id).unwrap().len(), 2);
+    assert!(harness.pax().list_all_conversations().unwrap().is_empty());
+}
+
+/// Saro restarts. Every conversation he created is listed, and only the ones core loads from the
+/// store can send.
+#[test]
+fn every_conversation_is_listed_after_a_restart() {
+    const SARO: usize = 0;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya = harness.raya().account();
+
+    let saro = harness.saro();
+    let group_v1 = saro
+        .create_group_convo_v1(std::slice::from_ref(&raya))
+        .unwrap();
+    let direct_v1 = saro.create_direct_convo_v1(raya.clone()).unwrap();
+    let group_v2 = saro
+        .create_group_convo_v2(std::slice::from_ref(&raya), "", "")
+        .unwrap();
+    let group_v3 = saro
+        .create_group_convo_v3(std::slice::from_ref(&raya), "", "")
+        .unwrap();
+    let direct_v2 = saro.create_direct_convo_v2(raya).unwrap();
+    harness.restart(SARO);
+
+    let mut listed = harness.saro().list_all_conversations().unwrap();
+    listed.sort();
+    let mut created = vec![
+        group_v1.clone(),
+        direct_v1.clone(),
+        group_v2,
+        group_v3,
+        direct_v2,
+    ];
+    created.sort();
+    assert_eq!(listed, created);
+    assert_eq!(
+        harness.saro().list_sendable_conversations().unwrap().len(),
+        2
+    );
+    assert!(harness.saro().can_send(&group_v1));
+    assert!(harness.saro().can_send(&direct_v1));
+}
+
+/// A store written before GroupV1's MLS state moved into it lists GroupV1 conversations with no
+/// state behind them. Core still opens, and lists such a conversation without loading it.
+#[test]
+fn a_record_without_stored_state_is_listed_but_not_loaded() {
+    const SARO: usize = 0;
+    const CONVO_ID: &str = "00c0ffee";
+
+    let mut harness = TestHarness::<1>::new(|_, _| {});
+    let tx = KvTransaction::begin(harness.saro().store()).unwrap();
+    tx.scope(Namespace::new("Conversations"), "")
+        .put(CONVO_ID.as_bytes(), b"GroupV1")
+        .unwrap();
+    tx.commit().unwrap();
+    harness.restart(SARO);
+
+    assert_eq!(
+        harness.saro().list_all_conversations().unwrap(),
+        vec![CONVO_ID.to_string()]
+    );
+    assert!(!harness.saro().can_send(CONVO_ID));
 }
 
 #[test]
