@@ -110,10 +110,8 @@ impl GroupV3Convo {
     ) -> Result<Self, ChatError> {
         let mut data = GroupV3ConvoData::initialize_group(cx, name, desc)?;
         data.add_founding_signers(cx, signers)?;
-        Ok(Self {
-            data,
-            state: Gv3States::initial(),
-        })
+        let state = Gv3States::initial(&mut data);
+        Ok(Self { data, state })
     }
 
     /// Joins from a Welcome, starting our SDS channel at `start`, the commit that added us. Also
@@ -150,10 +148,8 @@ impl GroupV3Convo {
             info!(convo = %data.convo_id, "a Welcome replaced a group we held");
         }
         data.enter_epoch(cx);
-        let convo = Self {
-            data,
-            state: Gv3States::initial(),
-        };
+        let state = Gv3States::initial(&mut data);
+        let convo = Self { data, state };
         Ok((convo, held.is_some()))
     }
 }

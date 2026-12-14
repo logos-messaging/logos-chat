@@ -14,11 +14,11 @@ impl StateMeta for IdleState {
         "Idle"
     }
 
-    fn on_enter(&self) {
+    fn on_enter(&self, _data: &mut GroupV3ConvoData) {
         info!(state = self.name(), "Enter State")
     }
 
-    fn on_exit(&self) {
+    fn on_exit(&self, _data: &mut GroupV3ConvoData) {
         info!(state = self.name(), "Exit State")
     }
 
