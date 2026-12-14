@@ -88,25 +88,3 @@ pub trait KvTx {
 
     fn commit(self: Box<Self>) -> Result<(), StorageError>;
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConversationMeta {
-    pub local_convo_id: String,
-    /// The name of the conversation's type, such as `GroupV1`.
-    pub convo_type: String,
-}
-
-pub trait ConversationStore {
-    fn save_conversation(&mut self, meta: &ConversationMeta) -> Result<(), StorageError>;
-
-    fn load_conversation(
-        &self,
-        local_convo_id: &str,
-    ) -> Result<Option<ConversationMeta>, StorageError>;
-
-    fn remove_conversation(&mut self, local_convo_id: &str) -> Result<(), StorageError>;
-
-    fn load_conversations(&self) -> Result<Vec<ConversationMeta>, StorageError>;
-
-    fn has_conversation(&self, local_convo_id: &str) -> Result<bool, StorageError>;
-}
