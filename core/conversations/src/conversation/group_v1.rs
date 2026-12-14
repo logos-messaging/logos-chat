@@ -9,7 +9,7 @@ use openmls::prelude::tls_codec::Deserialize;
 use openmls::prelude::*;
 use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::conversation::{ConversationId, ConversationIdRef, MessageId};
@@ -362,10 +362,20 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
             return Ok(ConvoOutcome::empty(self.id().to_string()));
         }
 
-        let processed = self
-            .mls_group
-            .process_message(&cx.mls(), protocol_message)
-            .map_err(ChatError::generic)?;
+        // OpenMLS stores the advanced message secrets before it validates a message, so a message
+        // it refuses is dropped with Ok and the transaction keeps them.
+        let processed = match self.mls_group.process_message(&cx.mls(), protocol_message) {
+            Ok(processed) => processed,
+            Err(
+                e @ (ProcessMessageError::StorageError(_) | ProcessMessageError::LibraryError(_)),
+            ) => {
+                return Err(ChatError::generic(e));
+            }
+            Err(e) => {
+                warn!(convo = %self.convo_id, error = %e, "dropping refused message");
+                return Ok(ConvoOutcome::empty(self.id().to_string()));
+            }
+        };
 
         // Resolved before `into_content` consumes the message. An application
         // message does not change the tree, so its sender's leaf is current.
@@ -375,7 +385,10 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         };
         let content = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(msg) => {
-                let reliable = ReliablePayload::decode(msg.into_bytes().as_slice())?;
+                let Ok(reliable) = ReliablePayload::decode(msg.into_bytes().as_slice()) else {
+                    warn!(convo = %self.convo_id, "dropping message without a payload");
+                    return Ok(ConvoOutcome::empty(self.id().to_string()));
+                };
                 cx.services.causal.on_receive(&self.convo_id, &reliable);
                 sender
                     .map(|leaf| {

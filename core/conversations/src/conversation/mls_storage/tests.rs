@@ -307,6 +307,88 @@ fn a_welcome_finds_its_key_package_outside_any_conversation_and_joins_into_one()
     );
 }
 
+/// The reason GroupV1 keeps the transaction of a message OpenMLS refuses.
+#[test]
+fn a_message_refused_after_decryption_has_already_stored_its_secrets() {
+    let (saro_store, raya_store) = (MemStore::new(), MemStore::new());
+    let crypto = LibcruxCryptoProvider::new().unwrap();
+    let saro = TestIdentity::new("saro");
+    let raya = TestIdentity::new("raya");
+
+    let raya_tx = KvTransaction::begin(&raya_store).unwrap();
+    let raya_key_package = {
+        let provider =
+            MlsPersistentPqProvider::new(&crypto, MlsAdapter::KeyPackages(key_packages(&raya_tx)));
+        build_key_package_in(&provider, &raya)
+            .unwrap()
+            .key_package()
+            .clone()
+    };
+    raya_tx.commit().unwrap();
+
+    let saro_tx = KvTransaction::begin(&saro_store).unwrap();
+    let group_id = GroupId::random(&crypto);
+    let instance = hex::encode(group_id.as_slice());
+    let provider = MlsPersistentPqProvider::new(
+        &crypto,
+        MlsAdapter::Convo(saro_tx.scope(GROUP_V1, &instance)),
+    );
+    let mut saro_group = MlsGroup::new_with_group_id(
+        &provider,
+        &saro,
+        &create_config(),
+        group_id.clone(),
+        saro.get_credential(),
+    )
+    .unwrap();
+    let (_commit, welcome, _group_info) = saro_group
+        .add_members(&provider, &saro, &[raya_key_package])
+        .unwrap();
+    saro_group.merge_pending_commit(&provider).unwrap();
+    // Signed with a key that is not Saro's leaf's: Raya can decrypt it, then refuses it.
+    let forged = saro_group
+        .create_message(&provider, &TestIdentity::new("pax"), b"forged")
+        .unwrap();
+    saro_tx.commit().unwrap();
+
+    let raya_tx = KvTransaction::begin(&raya_store).unwrap();
+    let MlsMessageBodyIn::Welcome(welcome) =
+        MlsMessageIn::tls_deserialize_exact_bytes(&welcome.to_bytes().unwrap())
+            .unwrap()
+            .extract()
+    else {
+        panic!("adding a member produces a welcome");
+    };
+    let provider =
+        MlsPersistentPqProvider::new(&crypto, MlsAdapter::KeyPackages(key_packages(&raya_tx)));
+    let processed = ProcessedWelcome::new_from_welcome(
+        &provider,
+        &MlsGroupJoinConfig::builder().build(),
+        welcome,
+    )
+    .unwrap();
+    let scope = raya_tx.scope(GROUP_V1, &instance);
+    let provider = MlsPersistentPqProvider::new(&crypto, MlsAdapter::Convo(scope));
+    let mut raya_group = processed
+        .into_staged_welcome(&provider, None)
+        .unwrap()
+        .into_group(&provider)
+        .unwrap();
+
+    let before = scope.scan_prefix(b"").unwrap();
+    let message = MlsMessageIn::tls_deserialize_exact_bytes(&forged.to_bytes().unwrap())
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    let refused = raya_group.process_message(&provider, message);
+
+    assert!(
+        matches!(refused, Err(ProcessMessageError::ValidationError(_))),
+        "{refused:?}"
+    );
+    assert_ne!(scope.scan_prefix(b"").unwrap(), before);
+}
+
 #[test]
 fn key_packages_for_one_signer_are_shared_and_another_signer_sees_none() {
     let store = MemStore::new();
