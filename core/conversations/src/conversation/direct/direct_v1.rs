@@ -30,6 +30,15 @@ impl DirectV1Convo {
         inner_group.add_signer(cx, members)?;
         Ok(Self { inner_group })
     }
+
+    pub fn load<S: ExternalServices>(
+        cx: &mut ConvoContext<'_, S>,
+        convo_id: String,
+    ) -> Result<Self, ChatError> {
+        Ok(Self {
+            inner_group: DelegateGroup::load(cx, convo_id)?,
+        })
+    }
 }
 
 impl Identified for DirectV1Convo {

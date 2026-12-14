@@ -26,7 +26,7 @@ use crate::{
 use conversation_list::ConversationList;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use tracing::{instrument, trace};
+use tracing::{instrument, trace, warn};
 
 pub use crate::conversation::ConversationId;
 
@@ -113,7 +113,7 @@ where
         let mls_identity = MlsIdentityProvider::new(ident);
         record::run(mls_identity.signer_key(), &mls_identity.participant_id());
 
-        Ok(Self {
+        let mut core = Self {
             store,
             services: ServiceContext::new(
                 delivery,
@@ -125,7 +125,9 @@ where
             pq_inbox,
             cached_convos: HashMap::new(),
             additional_convo_ids: HashMap::new(),
-        })
+        };
+        core.load_listed()?;
+        Ok(core)
     }
 }
 
@@ -190,7 +192,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(Namespace::new(DirectV2Convo::TYPE_NAME), &convo_id);
         let created = DirectV2Convo::create(&mut self.services.for_convo(kv), &convo_id, &signers);
-        let convo = Self::commit(tx, created)?;
+        let convo = Self::commit_new(tx, created)?;
         self.register_convo(
             Namespace::new(DirectV2Convo::TYPE_NAME),
             ConvoTypeOwned::Direct(Box::new(convo)),
@@ -214,7 +216,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), &convo_id);
         let created =
             DirectV1Convo::new(&mut self.services.for_convo(kv), convo_id.clone(), &signers);
-        let convo = Self::commit(tx, created)?;
+        let convo = Self::commit_new(tx, created)?;
         self.register_convo(
             Namespace::new(DirectV1Convo::TYPE_NAME),
             ConvoTypeOwned::Direct(Box::new(convo)),
@@ -245,10 +247,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let created = GroupV1Convo::new(&mut self.services.for_convo(kv), convo_id.clone())
             .and_then(|mut convo| {
                 convo.add_signer(&mut self.services.for_convo(kv), &signers)?;
-                Self::record(&tx, GroupV1Convo::TYPE_NAME, &convo_id)?;
                 Ok(convo)
             });
-        let convo = Self::commit(tx, created)?;
+        let convo = Self::commit_new(tx, created)?;
         self.register_convo(
             Namespace::new(GroupV1Convo::TYPE_NAME),
             ConvoTypeOwned::Group(Box::new(convo)),
@@ -268,7 +269,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         // invite delivery all happen separately.
 
         let signers = self.get_signers_for_participants(participants)?;
-        let convo = GroupV2Convo::new(&mut self.services, name, desc, &signers)?;
+        let tx = KvTransaction::begin(&self.store)?;
+        let created = GroupV2Convo::new(&mut self.services, name, desc, &signers);
+        let convo = Self::commit_new(tx, created)?;
         let convo_id = convo.id().to_string();
 
         self.register_convo(
@@ -297,7 +300,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             desc,
             &signers,
         );
-        let convo = Self::commit(tx, created)?;
+        let convo = Self::commit_new(tx, created)?;
         self.register_convo(
             Namespace::new(GroupV3Convo::TYPE_NAME),
             ConvoTypeOwned::Group(Box::new(convo)),
@@ -337,7 +340,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Add Member".into(),
             )),
         };
-        Self::commit(tx, added)
+        self.reload_if_dropped(convo_id, Self::commit(tx, added))
     }
 
     /// Ask a forked group to re-add us. Returns how many requests went out: 0
@@ -373,7 +376,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(*namespace, convo_id);
         let forced = group_convo.force_readd(&mut self.services.for_convo(kv), signer);
-        Self::commit(tx, forced)
+        self.reload_if_dropped(convo_id, Self::commit(tx, forced))
     }
 
     fn request_readd(&mut self, convo_id: &str, next_answerer: bool) -> Result<usize, ChatError> {
@@ -393,7 +396,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Re-add".into(),
             )),
         };
-        Self::commit(tx, requested)
+        self.reload_if_dropped(convo_id, Self::commit(tx, requested))
     }
 
     /// Remove members from an existing group conversation, naming them by
@@ -419,7 +422,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Remove Member".into(),
             )),
         };
-        Self::commit(tx, removed)
+        self.reload_if_dropped(convo_id, Self::commit(tx, removed))
     }
 
     /// Remove every installation of the given participants from a group conversation.
@@ -505,23 +508,8 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// about whether content can be sent or retrieved (see [`Self::can_send`] /
     /// [`Self::can_receive`] and [`Self::list_sendable_conversations`]).
     pub fn list_all_conversations(&self) -> Result<Vec<ConversationId>, ChatError> {
-        // Check Legacy load_convo store
         let tx = KvTransaction::begin(&self.store)?;
-        let mut convos = ConversationList::new(&tx).ids()?;
-
-        // Add cached mls convos
-        for convo in self.cached_convos.keys() {
-            convos.push(convo.to_string());
-        }
-
-        // A conversation can live in both the store and the in-memory cache (a
-        // DirectV1 join persists to the store and is also cached), so drop
-        // duplicates across the two. `Vec::dedup` only removes *consecutive*
-        // repeats and `cached_convos` iterates in nondeterministic HashMap
-        // order, so dedup through a set instead.
-        let mut seen = std::collections::HashSet::new();
-        convos.retain(|c| seen.insert(c.clone()));
-        Ok(convos)
+        Ok(ConversationList::new(&tx).ids()?)
     }
 
     /// The subset of [`Self::list_all_conversations`] that content can currently
@@ -569,21 +557,17 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// id assigned to the message so later acknowledgements can be matched to
     /// it.
     pub fn send_content(&mut self, convo_id: &str, content: &[u8]) -> Result<MessageId, ChatError> {
-        let tx = KvTransaction::begin(&self.store)?;
-        let mut loaded;
-        let scoped = match self.cached_convos.get_mut(convo_id) {
-            Some(scoped) => scoped,
-            None => {
-                loaded = Self::load_convo(&mut self.services, &tx, convo_id)?;
-                &mut loaded
-            }
-        };
+        let scoped = self
+            .cached_convos
+            .get_mut(convo_id)
+            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
 
+        let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(scoped.namespace, convo_id);
         let sent = scoped
             .convo
             .send_content(&mut self.services.for_convo(kv), content);
-        Self::commit(tx, sent)
+        self.reload_if_dropped(convo_id, Self::commit(tx, sent))
     }
 
     // Decode bytes and send to protocol for processing.
@@ -606,9 +590,6 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             c if self.additional_convo_ids.contains_key(&c) => {
                 self.dispatch_additional(&c, &env.payload).map(Into::into)
             }
-            c if self.is_listed(&c)? => self
-                .dispatch_to_convo(&c, &env.payload, delivery_info)
-                .map(Into::into),
             _ => Ok(PayloadOutcome::Empty),
         }
     }
@@ -621,14 +602,12 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let handled = self
             .pq_inbox
             .handle_frame(&mut self.services, &tx, &held, payload)
-            .and_then(|joined| self.refuse_listed(&tx, joined))
+            .and_then(|joined| self.refuse_held(joined))
             .and_then(|joined| {
-                // Core loads only GroupV1 from a record, so only GroupV1 gets one.
                 if let Some(joined) = &joined
                     && !joined.replaces
-                    && joined.convo.type_name() == GroupV1Convo::TYPE_NAME
                 {
-                    Self::record(&tx, GroupV1Convo::TYPE_NAME, joined.convo.id())?;
+                    Self::record(&tx, joined.convo.type_name(), joined.convo.id())?;
                 }
                 Ok(joined)
             });
@@ -677,23 +656,19 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         enc_payload_bytes: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
-        let tx = KvTransaction::begin(&self.store)?;
-        let mut loaded;
-        let scoped = match self.cached_convos.get_mut(convo_id) {
-            Some(scoped) => scoped,
-            None => {
-                loaded = Self::load_convo(&mut self.services, &tx, convo_id)?;
-                &mut loaded
-            }
-        };
+        let scoped = self
+            .cached_convos
+            .get_mut(convo_id)
+            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
 
+        let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(scoped.namespace, convo_id);
         let handled = scoped.convo.handle_payload(
             &mut self.services.for_convo(kv),
             enc_payload_bytes,
             delivery_info,
         );
-        Self::commit(tx, handled)
+        self.reload_if_dropped(convo_id, Self::commit(tx, handled))
     }
 
     // Dispatch a payload sent under an additional convo id to the conversation that declared it.
@@ -705,19 +680,20 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let (convo_id, tag) = self
             .additional_convo_ids
             .get(additional_id)
+            .cloned()
             .ok_or_else(|| ChatError::NoConvo(additional_id.to_string()))?;
         let scoped = self
             .cached_convos
-            .get_mut(convo_id)
+            .get_mut(&convo_id)
             .ok_or_else(|| ChatError::NoConvo(convo_id.clone()))?;
 
         let tx = KvTransaction::begin(&self.store)?;
-        let kv = tx.scope(scoped.namespace, convo_id);
+        let kv = tx.scope(scoped.namespace, &convo_id);
         let handled =
             scoped
                 .convo
-                .handle_additional_payload(&mut self.services.for_convo(kv), *tag, payload);
-        Self::commit(tx, handled)
+                .handle_additional_payload(&mut self.services.for_convo(kv), tag, payload);
+        self.reload_if_dropped(&convo_id, Self::commit(tx, handled))
     }
 
     /// Hands what the delivery service reported under the `receipt` its `publish` returned to the
@@ -769,26 +745,19 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(scoped.namespace, convo_id);
         let woken = scoped.convo.wakeup(&mut self.services.for_convo(kv));
-        Self::commit(tx, woken)
+        self.reload_if_dropped(convo_id, Self::commit(tx, woken))
     }
 
-    /// Refuses a join for a conversation this client lists, unless the join replaces it. A
-    /// conversation listed only by its record is not held, so its join starts from a cleared scope,
-    /// and the refusal drops the transaction that cleared it.
-    fn refuse_listed(
-        &self,
-        tx: &KvTransaction<'_>,
-        joined: Option<Joined<S>>,
-    ) -> Result<Option<Joined<S>>, ChatError> {
+    /// Refuses a join for a conversation core holds, unless the join replaces it. A conversation
+    /// listed only, whose type core cannot load yet, joins afresh.
+    fn refuse_held(&self, joined: Option<Joined<S>>) -> Result<Option<Joined<S>>, ChatError> {
         if let Some(joined) = &joined
             && !joined.replaces
+            && self.is_id_taken(joined.convo.id())
         {
-            let convo_id = joined.convo.id();
-            if self.is_id_taken(convo_id) || ConversationList::new(tx).contains(convo_id)? {
-                return Err(ChatError::generic(
-                    "a welcome for a conversation this client already lists",
-                ));
-            }
+            return Err(ChatError::generic(
+                "a welcome for a conversation this client already holds",
+            ));
         }
         Ok(joined)
     }
@@ -799,6 +768,42 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             tx.commit()?;
             Ok(value)
         })
+    }
+
+    /// Lands a new conversation's transaction with the conversation's record in it, or drops both
+    /// when the create failed.
+    fn commit_new<C: Identified + Typed>(
+        tx: KvTransaction<'_>,
+        created: Result<C, ChatError>,
+    ) -> Result<C, ChatError> {
+        let created = created.and_then(|convo| {
+            Self::record(&tx, convo.type_name(), convo.id())?;
+            Ok(convo)
+        });
+        Self::commit(tx, created)
+    }
+
+    /// Passes an operation's outcome through. A failed operation dropped its transaction, so the
+    /// cached conversation is reloaded from the store, which it may have run ahead of.
+    fn reload_if_dropped<T>(
+        &mut self,
+        convo_id: &str,
+        outcome: Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        if outcome.is_err() {
+            match self.load_stored(convo_id) {
+                Ok(scoped) => {
+                    self.cached_convos.insert(convo_id.to_string(), scoped);
+                }
+                // Core cannot load this type yet, so it keeps the cached instance.
+                Err(ChatError::UnsupportedConvoType(_)) => {}
+                Err(e) => {
+                    warn!(convo = %convo_id, error = %e, "evicting a conversation the store cannot reload");
+                    self.cached_convos.remove(convo_id);
+                }
+            }
+        }
+        outcome
     }
 
     /// Lists a conversation under its type's name, on the transaction writing its state.
@@ -857,6 +862,27 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.cached_convos.contains_key(id) || self.additional_convo_ids.contains_key(id)
     }
 
+    /// Caches every listed conversation core can rebuild from the store. One whose type core cannot
+    /// load yet, or whose state the store does not hold, stays listed only.
+    fn load_listed(&mut self) -> Result<(), ChatError> {
+        for convo_id in self.list_all_conversations()? {
+            match self.load_stored(&convo_id) {
+                Ok(ScopedConvo { namespace, convo }) => self.register_convo(namespace, convo)?,
+                Err(e @ (ChatError::UnsupportedConvoType(_) | ChatError::NoConvo(_))) => {
+                    warn!(convo = %convo_id, error = %e, "listed, but not loaded");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds `convo_id` from what the store last committed.
+    fn load_stored(&mut self, convo_id: &str) -> Result<ScopedConvo<S>, ChatError> {
+        let tx = KvTransaction::begin(&self.store)?;
+        Self::load_convo(&mut self.services, &tx, convo_id)
+    }
+
     /// Rebuilds a conversation from storage: the one site that branches on the type name a record
     /// stores.
     fn load_convo(
@@ -877,6 +903,17 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                     convo: ConvoTypeOwned::Group(Box::new(convo)),
                 })
             }
+            DirectV1Convo::TYPE_NAME => {
+                let namespace = Namespace::new(DirectV1Convo::TYPE_NAME);
+                let kv = tx.scope(namespace, convo_id);
+                let convo = DirectV1Convo::load(&mut cx.for_convo(kv), convo_id.into())?;
+                Ok(ScopedConvo {
+                    namespace,
+                    convo: ConvoTypeOwned::Direct(Box::new(convo)),
+                })
+            }
+            // GroupV3 and DirectV2 until their state is all in the store, GroupV2, whose MLS state
+            // stays in memory, and unknown types.
             other => Err(ChatError::UnsupportedConvoType(other.into())),
         }
     }
