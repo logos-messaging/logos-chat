@@ -1,12 +1,14 @@
 use std::fmt::Debug;
 
+use serde::{Deserialize, Serialize};
+
 use crate::proto::{self, Message};
 
 // Public type definitions
 
 // This struct represents Outbound data.
 // It wraps an encoded payload with a delivery address, so it can be handled by the delivery service.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AddressedEnvelope {
     pub delivery_address: String,
     pub data: Vec<u8>,

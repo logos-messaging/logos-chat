@@ -20,6 +20,7 @@ use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::{HpkeKeyPair, SignatureScheme};
 use prost::Message;
 use prost::bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 use super::payloads::{GroupV3External, GroupV3ExternalKind};
 use super::sealed::{MAX_SEALED_LEN, SealedMessage};
@@ -176,7 +177,7 @@ impl Admitted {
 }
 
 /// One state of the group. Branches of a fork share an epoch, so the id too.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Branch {
     pub epoch: u64,
     pub epoch_id: String,

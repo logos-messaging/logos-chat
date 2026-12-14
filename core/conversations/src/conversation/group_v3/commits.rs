@@ -1,6 +1,7 @@
 use crate::conversation::mls_storage::MlsAdapter;
 use crate::kv::ScopedKvStore;
 use openmls::group::StagedCommit;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::conversation::mls_utils::EpochFingerprint;
@@ -13,6 +14,7 @@ use super::{GroupV3Convo, readd, trace};
 /// A commit that has been generated, but not applied. Commits are either `Pending` created by this member, or `Staged`.
 /// PendingCommits are grouped with the outbound payloads, so that welcomes are not sent until the commit is finalized.
 /// openmls holds a `Pending` commit itself, as the group's pending commit.
+#[derive(Serialize, Deserialize)]
 pub(super) enum DeferredCommit {
     Pending(Vec<AddressedEnvelope>),
     Staged(StagedCommit),

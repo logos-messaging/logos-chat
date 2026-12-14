@@ -591,8 +591,8 @@ fn hear_each_other(h: &mut TestHarness<3>, convo: &str) {
     h.process_until(|h| h.saro().check(convo, b"thanks"));
 }
 
-/// Raya restarts while a member, so her group's state outlives the core that held it. Saro then
-/// removes her and adds her again, and her Welcome joins afresh.
+/// Raya restarts while a member, and her new core loads the group from the store. Saro then
+/// removes her and adds her again, and her Welcome replaces the group she was removed from.
 #[test]
 fn a_member_who_restarted_can_be_removed_and_added_again() {
     const RAYA: usize = 1;
@@ -610,8 +610,8 @@ fn a_member_who_restarted_can_be_removed_and_added_again() {
     hear_each_other(&mut h, &convo);
 }
 
-/// Raya applies her removal and restarts, then Saro adds her again. Her new core does not hold
-/// the group she was removed from, so her Welcome joins afresh rather than replacing it.
+/// Raya applies her removal and restarts, then Saro adds her again. Her new core loads the group
+/// she was removed from, and her Welcome replaces it.
 #[test]
 fn a_removed_member_who_restarted_can_be_added_again() {
     const RAYA: usize = 1;

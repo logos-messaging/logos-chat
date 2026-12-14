@@ -130,7 +130,9 @@ fn validate_keypackage<S: ExternalServices>(
 
 /// Names a group's state at one epoch: a short hash of the epoch authenticator.
 /// Two branches of a fork at the same epoch get different values.
-#[derive(Debug, PartialEq, Clone, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, PartialEq, Clone, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct EpochFingerprint([u8; 7]);
 
 const EPOCH_FINGERPRINT_LABEL: &[u8] = b"logos-chat|epoch-fingerprint|v1\0";
