@@ -74,10 +74,13 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
 }
 
 /// What the state machine itself needs from a state.
+///
+/// - `on_exit` undoes what `on_enter` set up; both run on every move, however it was caused.
+/// - Neither can fail or reach services: anything that publishes belongs in an op.
 pub(super) trait StateMeta {
     fn name(&self) -> &'static str;
-    fn on_enter(&self);
-    fn on_exit(&self);
+    fn on_enter(&self, data: &mut GroupV3ConvoData);
+    fn on_exit(&self, data: &mut GroupV3ConvoData);
 
     /// The sync state changed during an op; the state to move to, if any.
     fn on_sync_change(&self, data: &mut GroupV3ConvoData, now: &SyncState) -> Option<Gv3States>;
@@ -114,9 +117,9 @@ pub(super) enum Gv3States {
 
 impl Gv3States {
     /// The state a conversation starts in.
-    pub(super) fn initial() -> Self {
+    pub(super) fn initial(data: &mut GroupV3ConvoData) -> Self {
         let state = Self::idle();
-        state.meta().on_enter();
+        state.meta().on_enter(data);
         state
     }
 
@@ -138,13 +141,13 @@ impl Gv3States {
         self.meta().name()
     }
 
-    fn set_state(&mut self, state: Gv3States) {
+    fn set_state(&mut self, data: &mut GroupV3ConvoData, state: Gv3States) {
         if *self != state {
             let from = self.name();
-            self.meta().on_exit();
+            self.meta().on_exit(data);
             *self = state;
             debug!(from, to = self.name(), "groupv3 state changed");
-            self.meta().on_enter();
+            self.meta().on_enter(data);
         }
     }
 
@@ -158,7 +161,7 @@ impl Gv3States {
 
         let result = op(self.ops(), data).map(|update| {
             if let Some(next) = update.next {
-                self.set_state(next);
+                self.set_state(data, next);
             }
             update.value
         });
@@ -168,7 +171,7 @@ impl Gv3States {
         if now != before
             && let Some(next) = self.meta().on_sync_change(data, &now)
         {
-            self.set_state(next);
+            self.set_state(data, next);
         }
 
         result
