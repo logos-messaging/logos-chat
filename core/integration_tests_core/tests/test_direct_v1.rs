@@ -112,6 +112,38 @@ fn an_invite_replayed_after_a_restart_is_rejected() {
     assert_eq!(harness.raya().stored("GroupV1", &convo_id), stored);
 }
 
+/// Raya restarts. Her new core lists the conversation by its record, and loads it from the
+/// store to send in it.
+#[test]
+fn a_conversation_is_listed_and_loaded_after_a_restart() {
+    const RAYA: usize = 1;
+    const MSG: &[u8] = b"after the restart";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    let (invite, info) = harness.raya().ds().poll().expect("invite for raya");
+    harness
+        .raya()
+        .handle_payload(&invite, Some(&info))
+        .expect("raya joins");
+    harness.restart(RAYA);
+
+    assert_eq!(
+        harness.raya().list_all_conversations().unwrap(),
+        vec![convo_id.clone()]
+    );
+    harness
+        .raya()
+        .send_content(&convo_id, MSG)
+        .expect("raya sends from what she stored");
+    harness.process_until(|h| h.saro().check(&convo_id, MSG));
+}
+
 #[test]
 fn invite_for_another_installation_is_rejected() {
     let mut harness = TestHarness::<3>::new(|_, _| {});

@@ -46,6 +46,10 @@ pub fn get_migrations() -> Vec<(&'static str, &'static str)> {
             "010_conversation_type_names",
             include_str!("migrations/010_conversation_type_names.sql"),
         ),
+        (
+            "011_conversation_list_in_kv",
+            include_str!("migrations/011_conversation_list_in_kv.sql"),
+        ),
     ]
 }
 

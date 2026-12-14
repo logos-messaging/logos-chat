@@ -16,7 +16,7 @@ use crate::kv::ScopedKvStore;
 use crate::service_traits::AuthService;
 use crate::service_traits::WakeupService;
 use crate::tracked_delivery::TrackedDelivery;
-use crate::{ConversationStore, DeliveryService, KvStore, RegistrationService};
+use crate::{DeliveryService, KvStore, RegistrationService};
 
 /// Bundles the external service types (`DS`, `RS`, `CS`) behind one `S`. The
 /// `(DS, RS, CS)` tuple impl lets them still be supplied separately.
@@ -26,7 +26,7 @@ pub trait ExternalServices {
     type DS: DeliveryService;
     type RS: RegistrationService;
     type WS: WakeupService;
-    type CS: KvStore + ConversationStore;
+    type CS: KvStore;
 }
 
 impl<IP, AS, DS, RS, WS, CS> ExternalServices for (IP, AS, DS, RS, WS, CS)
@@ -36,7 +36,7 @@ where
     DS: DeliveryService,
     RS: RegistrationService,
     WS: WakeupService,
-    CS: KvStore + ConversationStore,
+    CS: KvStore,
 {
     type IP = IP;
     type AS = AS;

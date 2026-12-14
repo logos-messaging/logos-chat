@@ -6,13 +6,9 @@ mod identity;
 mod kv;
 mod migrations;
 
-use libchat::{ConversationMeta, ConversationStore, StorageError};
-use rusqlite::params;
+use libchat::StorageError;
 
-use crate::{
-    common::SqliteDb,
-    errors::{map_optional_row, map_rusqlite_error},
-};
+use crate::common::SqliteDb;
 
 pub use common::{DbKey, StorageConfig};
 
@@ -42,153 +38,39 @@ impl SqliteStore {
     }
 }
 
-impl ConversationStore for SqliteStore {
-    /// Saves conversation metadata.
-    fn save_conversation(&mut self, meta: &ConversationMeta) -> Result<(), StorageError> {
-        self.db
-            .connection()
-            .execute(
-                "INSERT OR REPLACE INTO conversations (local_convo_id, convo_type) VALUES (?1, ?2)",
-                params![meta.local_convo_id, meta.convo_type],
-            )
-            .map_err(map_rusqlite_error)?;
-        Ok(())
-    }
-
-    /// Loads a single conversation record by its local ID.
-    fn load_conversation(
-        &self,
-        local_convo_id: &str,
-    ) -> Result<Option<ConversationMeta>, StorageError> {
-        let mut stmt = self
-            .db
-            .connection()
-            .prepare(
-                "SELECT local_convo_id, convo_type FROM conversations WHERE local_convo_id = ?1",
-            )
-            .map_err(map_rusqlite_error)?;
-
-        let result = stmt.query_row(params![local_convo_id], |row| {
-            let local_convo_id: String = row.get(0)?;
-            let convo_type: String = row.get(1)?;
-            Ok(ConversationMeta {
-                local_convo_id,
-                convo_type,
-            })
-        });
-
-        map_optional_row(result)
-    }
-
-    /// Removes a conversation by its local ID.
-    fn remove_conversation(&mut self, local_convo_id: &str) -> Result<(), StorageError> {
-        self.db
-            .connection()
-            .execute(
-                "DELETE FROM conversations WHERE local_convo_id = ?1",
-                params![local_convo_id],
-            )
-            .map_err(map_rusqlite_error)?;
-        Ok(())
-    }
-
-    /// Loads all conversation records.
-    fn load_conversations(&self) -> Result<Vec<ConversationMeta>, StorageError> {
-        let mut stmt = self
-            .db
-            .connection()
-            .prepare("SELECT local_convo_id, convo_type FROM conversations")
-            .map_err(map_rusqlite_error)?;
-
-        let records = stmt
-            .query_map([], |row| {
-                let local_convo_id: String = row.get(0)?;
-                let convo_type: String = row.get(1)?;
-                Ok(ConversationMeta {
-                    local_convo_id,
-                    convo_type,
-                })
-            })
-            .map_err(map_rusqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_rusqlite_error)?;
-
-        Ok(records)
-    }
-
-    /// Checks if a conversation exists by its local ID.
-    fn has_conversation(&self, local_convo_id: &str) -> Result<bool, StorageError> {
-        let exists: bool = self
-            .db
-            .connection()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM conversations WHERE local_convo_id = ?1)",
-                params![local_convo_id],
-                |row| row.get(0),
-            )
-            .map_err(map_rusqlite_error)?;
-        Ok(exists)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use libchat::{ConversationMeta, ConversationStore};
+    use libchat::{KvStore, Namespace, Scope};
 
     use super::*;
 
     #[test]
-    fn test_conversation_roundtrip() {
-        let mut storage = SqliteStore::new(StorageConfig::InMemory).unwrap();
-
-        // Initially empty
-        let convos = storage.load_conversations().unwrap();
-        assert!(convos.is_empty());
-
-        // Save conversations
-        storage
-            .save_conversation(&ConversationMeta {
-                local_convo_id: "local_1".into(),
-                convo_type: "GroupV1".into(),
-            })
-            .unwrap();
-        storage
-            .save_conversation(&ConversationMeta {
-                local_convo_id: "local_2".into(),
-                convo_type: "GroupV1".into(),
-            })
-            .unwrap();
-
-        let convos = storage.load_conversations().unwrap();
-        assert_eq!(convos.len(), 2);
-
-        // Remove one
-        storage.remove_conversation("local_1").unwrap();
-        let convos = storage.load_conversations().unwrap();
-        assert_eq!(convos.len(), 1);
-        assert_eq!(convos[0].local_convo_id, "local_2");
-        assert_eq!(convos[0].convo_type, "GroupV1");
-    }
-
-    #[test]
-    fn test_group_v1_records_are_renamed() {
+    fn records_move_into_the_conversation_list() {
         let mut storage = SqliteStore::in_memory();
         let conn = storage.db.connection_mut();
-        // A record saved before migration 010. Deleting 010's row from _migrations makes
-        // apply_migrations run it again.
-        conn.execute(
-            "INSERT INTO conversations (local_convo_id, convo_type) VALUES ('local_1', 'group_v1')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "DELETE FROM _migrations WHERE name = '010_conversation_type_names'",
-            [],
+        // A record saved before migration 010, in the table migration 011 drops. Deleting both
+        // migrations' rows from _migrations makes apply_migrations run them again.
+        conn.execute_batch(
+            "CREATE TABLE conversations (local_convo_id TEXT PRIMARY KEY, convo_type TEXT NOT NULL);
+             INSERT INTO conversations (local_convo_id, convo_type) VALUES ('local_1', 'group_v1');
+             DELETE FROM _migrations
+                 WHERE name IN ('010_conversation_type_names', '011_conversation_list_in_kv');",
         )
         .unwrap();
         migrations::apply_migrations(conn).unwrap();
 
-        let convo = storage.load_conversation("local_1").unwrap().unwrap();
-        assert_eq!(convo.convo_type, "GroupV1");
+        let list = Scope {
+            ns: Namespace::new("Conversations"),
+            instance: "",
+        };
+        let tx = storage.begin().unwrap();
+        assert_eq!(
+            tx.scan_prefix(&list, b"").unwrap(),
+            vec![(b"local_1".to_vec(), b"GroupV1".to_vec())]
+        );
+        assert_eq!(
+            tx.get(&list, b"local_1").unwrap(),
+            Some(b"GroupV1".to_vec())
+        );
     }
 }
