@@ -12,8 +12,8 @@ use components::HttpAuthClient;
 use components::basic_file_key_vault::BasicFileKeyVault;
 use crossbeam_channel::Receiver;
 use logos_chat::{
-    AuthService, ChatClient, DbKey, Event, GroupV2Config, Installation, KvStore, LogosConfig,
-    P2pConfig, REGISTRY_ENDPOINT, RegistrationService, RegistryPublishMode, Transport,
+    AuthService, ChatClient, DbKey, Event, GroupV2Config, IdentityMode, Installation, KvStore,
+    LogosConfig, P2pConfig, REGISTRY_ENDPOINT, RegistrationService, RegistryPublishMode, Transport,
 };
 
 use app::ChatApp;
@@ -182,7 +182,10 @@ fn main() -> Result<()> {
                 config.set_group_v2_config(group_v2);
             }
 
-            // A smoketest's keys are throwaway, so each run starts a fresh identity.
+            // A smoketest's keys are throwaway, so each run starts a fresh identity and stores nothing.
+            if cli.smoketest {
+                config.set_identity_mode(IdentityMode::Ephemeral);
+            }
             let vault_dir = if cli.smoketest {
                 std::env::temp_dir().join(format!("chat-cli-smoketest-{}", std::process::id()))
             } else {
