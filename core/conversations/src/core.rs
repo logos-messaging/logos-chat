@@ -740,7 +740,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
 
     /// Replaces a cached conversation with what the store last committed.
     fn reload(&mut self, convo_id: &str) {
-        match Self::load_convo(&mut self.services, &self.store, convo_id) {
+        match Self::load_convo(&mut self.services, &self.store, convo_id, Rebuild::Reload) {
             Ok(scoped) => {
                 self.cached_convos.insert(convo_id.to_string(), scoped);
             }
@@ -762,7 +762,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// load yet, or whose state the store does not hold, stays listed only.
     fn load_listed(&mut self) -> Result<(), ChatError> {
         for convo_id in self.list_all_conversations()? {
-            match Self::load_convo(&mut self.services, &self.store, &convo_id) {
+            match Self::load_convo(&mut self.services, &self.store, &convo_id, Rebuild::Open) {
                 Ok(ScopedConvo { namespace, convo }) => self.register_convo(namespace, convo)?,
                 Err(e @ (ChatError::UnsupportedConvoType(_) | ChatError::NoConvo(_))) => {
                     warn!(convo = %convo_id, error = %e, "listed, but not loaded");
@@ -779,6 +779,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         cx: &mut ServiceContext<S>,
         store: &S::CS,
         convo_id: &str,
+        rebuild: Rebuild,
     ) -> Result<ScopedConvo<S>, ChatError> {
         // Only reads, so the transaction is dropped.
         let tx = KvTransaction::begin(store)?;
@@ -804,8 +805,31 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                     convo: ConvoTypeOwned::Direct(Box::new(convo)),
                 })
             }
-            // GroupV3 and DirectV2 until their state is all in the store, GroupV2, whose MLS state
-            // stays in memory, and unknown types.
+            GroupV3Convo::TYPE_NAME => {
+                let namespace = Namespace::new(GroupV3Convo::TYPE_NAME);
+                let kv = tx.scope(namespace, convo_id);
+                let convo = GroupV3Convo::load(&mut cx.in_transaction(kv))?;
+                if rebuild == Rebuild::Open {
+                    convo.init(cx)?;
+                }
+                Ok(ScopedConvo {
+                    namespace,
+                    convo: ConvoTypeOwned::Group(Box::new(convo)),
+                })
+            }
+            DirectV2Convo::TYPE_NAME => {
+                let namespace = Namespace::new(DirectV2Convo::TYPE_NAME);
+                let kv = tx.scope(namespace, convo_id);
+                let convo = DirectV2Convo::load(&mut cx.in_transaction(kv))?;
+                if rebuild == Rebuild::Open {
+                    convo.init(cx)?;
+                }
+                Ok(ScopedConvo {
+                    namespace,
+                    convo: ConvoTypeOwned::Direct(Box::new(convo)),
+                })
+            }
+            // GroupV2, whose MLS state stays in memory, and unknown types.
             other => Err(ChatError::UnsupportedConvoType(other.into())),
         }
     }
@@ -850,6 +874,14 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
 
         Ok(signers)
     }
+}
+
+/// Whether core rebuilds a conversation for this process, or one this process already runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rebuild {
+    Open,
+    /// After a dropped transaction. The conversation keeps its subscriptions and timers.
+    Reload,
 }
 
 /// A cached conversation and the namespace its state lives in. The namespace outlasts a re-add:

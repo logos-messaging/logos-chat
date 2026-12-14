@@ -6,6 +6,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use super::debug_data::DebugState;
 use crate::conversation::mls_utils::EpochFingerprint;
 
@@ -21,12 +23,35 @@ pub(super) struct Timeout {
     deferred: BTreeSet<EpochFingerprint>,
 }
 
+/// What [`Timeout`] keeps across a restart. The timeout itself comes from the build.
+#[derive(Serialize, Deserialize)]
+pub(super) struct StoredTimeout {
+    due: Option<Duration>,
+    deferred: BTreeSet<EpochFingerprint>,
+}
+
 impl Timeout {
     pub(super) fn new(timeout: Duration) -> Self {
         Self {
             timeout,
             due: None,
             deferred: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn stored(&self) -> StoredTimeout {
+        StoredTimeout {
+            due: self.due,
+            deferred: self.deferred.clone(),
+        }
+    }
+
+    /// A timer of `timeout` that resumes what [`Self::stored`] kept.
+    pub(super) fn restore(timeout: Duration, stored: StoredTimeout) -> Self {
+        Self {
+            timeout,
+            due: stored.due,
+            deferred: stored.deferred,
         }
     }
 

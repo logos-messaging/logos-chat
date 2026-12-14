@@ -122,6 +122,22 @@ impl DebugState {
         }
     }
 
+    /// Each member's reported epochs, by signer key.
+    pub(crate) fn stored(&self) -> Vec<(Vec<u8>, BTreeMap<u64, String>)> {
+        self.epoch_histories
+            .iter()
+            .map(|(signer, epochs)| (signer.as_bytes().to_vec(), epochs.clone()))
+            .collect()
+    }
+
+    pub(crate) fn restore(stored: Vec<(Vec<u8>, BTreeMap<u64, String>)>) -> Self {
+        let epoch_histories = stored
+            .into_iter()
+            .map(|(signer, epochs)| (SignerKey::from(signer.as_slice()), epochs))
+            .collect();
+        Self { epoch_histories }
+    }
+
     /// Whether another member reported `state` as its own at `epoch`.
     pub(crate) fn reported(&self, epoch: u64, state: &EpochFingerprint) -> bool {
         let state = state.to_string();

@@ -1,12 +1,13 @@
 use openmls::group::MlsGroup;
 use prost::Message;
+use serde::{Deserialize, Serialize};
 
 use crate::ChatError;
 use crate::conversation::mls_utils::EpochFingerprint;
 
 const MAX_EPOCH_HISTORY: usize = 3;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpochData {
     epoch_num: u64,
     /// Newest first: `history[i]` is the fingerprint from `i` epochs back.

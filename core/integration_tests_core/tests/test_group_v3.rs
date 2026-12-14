@@ -72,6 +72,85 @@ fn groupv3_keeps_its_sds_channel_in_the_groups_scope() {
     assert!(kv.get(entry.as_bytes()).unwrap().is_some());
 }
 
+/// Saro's store refuses the commit of his send. Core reloads his group from the store, which never
+/// logged the message. Raya does not hear it, and Saro's next message does not wait on it.
+#[test]
+fn groupv3_a_dropped_send_does_not_hold_up_the_next_message() {
+    const DROPPED: &[u8] = b"dropped";
+    const SENT: &[u8] = b"sent";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, DROPPED)
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    harness.saro().send_content(&convo_id, SENT).unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, SENT));
+    assert!(!harness.raya().check(&convo_id, DROPPED));
+}
+
+/// A group core reloads after a dropped transaction keeps the one tick it had.
+#[test]
+fn groupv3_a_reloaded_group_keeps_one_tick() {
+    const SARO: usize = 0;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    assert_eq!(harness.pending_wakeups(SARO, &convo_id), 1);
+}
+
+/// Raya restarts. Her new core loads the group from the store and arms its tick, and she and Saro
+/// still hear each other.
+#[test]
+fn groupv3_a_restarted_member_hears_and_is_heard() {
+    const RAYA: usize = 1;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    harness.restart(RAYA);
+    assert_eq!(harness.pending_wakeups(RAYA, &convo_id), 1);
+
+    harness
+        .saro()
+        .send_content(&convo_id, b"after the restart")
+        .unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"after the restart"));
+    harness
+        .raya()
+        .send_content(&convo_id, b"heard you")
+        .unwrap();
+    harness.process_until(|h| h.saro().check(&convo_id, b"heard you"));
+}
+
+/// Raya sends, Saro hears her, and Raya restarts. Saro's answer names her message, which SDS
+/// ignores when it comes back to her. Her new core holds it in the SDS log, so she hears the answer.
+#[test]
+fn groupv3_a_restarted_member_hears_an_answer_to_her_own_message() {
+    const RAYA: usize = 1;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    harness.raya().send_content(&convo_id, b"question").unwrap();
+    harness.process_until(|h| h.saro().check(&convo_id, b"question"));
+    harness.restart(RAYA);
+
+    harness.saro().send_content(&convo_id, b"answer").unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"answer"));
+}
+
 #[test]
 fn groupv3_repeated_content_gets_distinct_ids() {
     let mut harness = TestHarness::<2>::new(|_, _| {});
@@ -180,6 +259,33 @@ fn create_group_for_adds(harness: &mut TestHarness<4>) -> String {
         .expect("saro create group");
     harness.process_until_label("Raya join", |h| h.raya().convo_count() == 1);
     convo_id
+}
+
+/// Saro adds Pax and restarts before the add is finalized. His new core loads the deferred commit
+/// with the Welcome it holds and finalizes it on time, so Pax joins.
+#[test]
+fn groupv3_an_add_deferred_before_a_restart_lands_after_it() {
+    const SARO: usize = 0;
+
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+    let pax = harness.pax().account();
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+    harness.restart(SARO);
+
+    harness.process_until_label("Pax join", |h| {
+        h.pax().convo_count() == 1 && h.saro().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+    harness
+        .saro()
+        .send_content(&convo_id, b"welcome")
+        .expect("saro send");
+    harness.process_until(|h| {
+        h.pax().check(&convo_id, b"welcome") && h.raya().check(&convo_id, b"welcome")
+    });
 }
 
 #[test]
