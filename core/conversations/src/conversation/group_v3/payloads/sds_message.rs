@@ -40,6 +40,15 @@ impl EncryptedSdsMessage {
     }
 }
 
+/// Encodes `header` as it travels, without content.
+pub fn encode_header(header: sds::Header) -> Vec<u8> {
+    SdsHeader::from(header).encode_to_vec()
+}
+
+pub fn decode_header(bytes: &[u8]) -> Result<sds::Header, prost::DecodeError> {
+    Ok(SdsHeader::decode(bytes)?.into())
+}
+
 /// The SDS spec's `Message` without its content, which travels as `payload`.
 #[derive(Clone, PartialEq, Message)]
 struct SdsHeader {

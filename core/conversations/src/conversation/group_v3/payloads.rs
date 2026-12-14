@@ -45,7 +45,7 @@ mod sds_message;
 
 pub use epoch_data::EpochData;
 use epoch_data::EpochDataProto;
-pub use sds_message::EncryptedSdsMessage;
+pub use sds_message::{EncryptedSdsMessage, decode_header, encode_header};
 
 pub fn message_id_for(content: &[u8]) -> MessageId {
     blake2b_hex::<hash_size::MessageId>(&["logos-chat|message_id|".as_bytes(), content])
