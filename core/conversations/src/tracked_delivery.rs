@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
 use crate::DeliveryService;
-use crate::types::{AddressedEnvelope, DeliveryMsgId, PublishReceipt, PublishedId};
+use crate::types::{AddressedEnvelope, DeliveryInfo, DeliveryMsgId, PublishReceipt, PublishedId};
 
 /// A Wrapper for a DeliveryService which keeps the delivery tracking state
+///
+/// Holds every envelope published through it until [`Self::flush`], which core calls once the
+/// operation's transaction has committed, or [`Self::discard`] once it was dropped.
 ///
 /// A service that learns a payload's id only after `publish` returns names the payload by its own
 /// receipt. This type keeps the message each receipt names, so implementations need not.
@@ -11,13 +14,25 @@ use crate::types::{AddressedEnvelope, DeliveryMsgId, PublishReceipt, PublishedId
 pub struct TrackedDelivery<T: DeliveryService> {
     inner: T,
     pending: HashMap<PublishReceipt, TrackedMessage>,
+    /// In publish order, each with the message whose result its conversation tracks.
+    held: Vec<(AddressedEnvelope, Option<TrackedMessage>)>,
 }
 
 /// The message a payload carries, kept until the service reports the payload's id.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedMessage {
     pub convo_id: String,
     pub message_id: String,
+}
+
+/// What publishing the held envelopes returned.
+#[derive(Debug)]
+pub struct Flushed<E> {
+    /// Each tracked message's result: its payload's id, or `None` when publishing failed. A
+    /// message whose id the service reports later has none yet.
+    pub reports: Vec<(TrackedMessage, Option<DeliveryInfo>)>,
+    /// Why publishing an envelope no conversation tracks failed, for each that did.
+    pub failures: Vec<E>,
 }
 
 impl<T: DeliveryService> TrackedDelivery<T> {
@@ -25,6 +40,7 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         Self {
             inner,
             pending: HashMap::new(),
+            held: Vec::new(),
         }
     }
 
@@ -32,26 +48,48 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         &mut self.inner
     }
 
-    /// Publishes `envelope`, which carries `message_id` in `convo_id`, and returns the payload's
-    /// id if the service knows it. A receipt keeps the message for [`Self::take_tracked`].
+    /// Holds `envelope`, which carries `message_id` in `convo_id`. Its result is reported to
+    /// `convo_id` after the flush, or later under a receipt.
     pub fn publish_tracked(
         &mut self,
         envelope: AddressedEnvelope,
         convo_id: &str,
         message_id: &str,
-    ) -> Result<Option<DeliveryMsgId>, T::Error> {
-        Ok(match self.inner.publish(envelope)? {
-            PublishedId::Known(delivery_msg_id) => Some(delivery_msg_id),
-            PublishedId::Pending(receipt) => {
-                let message = TrackedMessage {
-                    convo_id: convo_id.into(),
-                    message_id: message_id.into(),
-                };
-                self.pending.insert(receipt, message);
-                None
+    ) {
+        let message = TrackedMessage {
+            convo_id: convo_id.into(),
+            message_id: message_id.into(),
+        };
+        self.held.push((envelope, Some(message)));
+    }
+
+    /// Publishes every held envelope, in order, a failure included.
+    pub fn flush(&mut self) -> Flushed<T::Error> {
+        let mut flushed = Flushed {
+            reports: Vec::new(),
+            failures: Vec::new(),
+        };
+        for (envelope, tracked) in std::mem::take(&mut self.held) {
+            match (self.inner.publish(envelope), tracked) {
+                (Ok(PublishedId::Known(delivery_msg_id)), Some(message)) => {
+                    flushed
+                        .reports
+                        .push((message, Some(DeliveryInfo { delivery_msg_id })));
+                }
+                (Ok(PublishedId::Pending(receipt)), Some(message)) => {
+                    self.pending.insert(receipt, message);
+                }
+                (Ok(_), _) => {}
+                (Err(_), Some(message)) => flushed.reports.push((message, None)),
+                (Err(e), None) => flushed.failures.push(e),
             }
-            PublishedId::Unknown => None,
-        })
+        }
+        flushed
+    }
+
+    /// Drops every held envelope, with the transaction that made them.
+    pub fn discard(&mut self) {
+        self.held.clear();
     }
 
     /// The message published under `receipt`, for the service's first report under it only.
@@ -63,8 +101,10 @@ impl<T: DeliveryService> TrackedDelivery<T> {
 impl<T: DeliveryService> DeliveryService for TrackedDelivery<T> {
     type Error = T::Error;
 
+    /// Holds `envelope`: a failure to publish it fails the operation, at the flush.
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, Self::Error> {
-        self.inner.publish(envelope)
+        self.held.push((envelope, None));
+        Ok(PublishedId::Unknown)
     }
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error> {
@@ -83,73 +123,117 @@ impl<T: DeliveryService> DeliveryService for TrackedDelivery<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
     use super::*;
 
-    /// A service whose `publish` returns `next`.
-    #[derive(Debug)]
-    struct Returns {
-        next: PublishedId,
+    /// A service whose `publish` returns the next of `results`, and records what it published.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        results: Vec<Result<PublishedId, String>>,
+        published: Vec<Vec<u8>>,
     }
 
-    impl DeliveryService for Returns {
-        type Error = Infallible;
+    impl DeliveryService for Scripted {
+        type Error = String;
 
-        fn publish(&mut self, _: AddressedEnvelope) -> Result<PublishedId, Infallible> {
-            Ok(self.next.clone())
+        fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
+            self.published.push(envelope.data);
+            self.results.remove(0)
         }
 
-        fn subscribe(&mut self, _: &str) -> Result<(), Infallible> {
+        fn subscribe(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
 
-        fn fetch_messages(&mut self, _: &str, _: &[DeliveryMsgId]) -> Result<(), Infallible> {
+        fn fetch_messages(&mut self, _: &str, _: &[DeliveryMsgId]) -> Result<(), String> {
             Ok(())
         }
     }
 
-    fn envelope() -> AddressedEnvelope {
+    fn envelope(data: &[u8]) -> AddressedEnvelope {
         AddressedEnvelope {
             delivery_address: "group".into(),
-            data: b"m1".to_vec(),
+            data: data.to_vec(),
         }
+    }
+
+    fn message(id: &str) -> TrackedMessage {
+        TrackedMessage {
+            convo_id: "convo".into(),
+            message_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn nothing_goes_out_before_the_flush() {
+        let mut delivery = TrackedDelivery::new(Scripted::default());
+
+        delivery.publish(envelope(b"m1")).unwrap();
+        delivery.publish_tracked(envelope(b"m2"), "convo", "m2");
+
+        assert!(delivery.get_mut().published.is_empty());
+    }
+
+    #[test]
+    fn a_discarded_envelope_never_goes_out() {
+        let mut delivery = TrackedDelivery::new(Scripted::default());
+
+        delivery.publish(envelope(b"m1")).unwrap();
+        delivery.discard();
+        let flushed = delivery.flush();
+
+        assert!(delivery.get_mut().published.is_empty());
+        assert!(flushed.reports.is_empty() && flushed.failures.is_empty());
+    }
+
+    #[test]
+    fn a_flush_publishes_every_envelope_in_order_past_a_failure() {
+        let id = DeliveryMsgId::from(b"h3".to_vec());
+        let mut delivery = TrackedDelivery::new(Scripted {
+            results: vec![
+                Err("refused".into()),
+                Err("refused".into()),
+                Ok(PublishedId::Known(id.clone())),
+            ],
+            ..Default::default()
+        });
+
+        delivery.publish(envelope(b"m1")).unwrap();
+        delivery.publish_tracked(envelope(b"m2"), "convo", "m2");
+        delivery.publish_tracked(envelope(b"m3"), "convo", "m3");
+        let flushed = delivery.flush();
+
+        assert_eq!(delivery.get_mut().published, [b"m1", b"m2", b"m3"]);
+        assert_eq!(flushed.failures, ["refused"]);
+        assert_eq!(
+            flushed.reports,
+            [
+                (message("m2"), None),
+                (
+                    message("m3"),
+                    Some(DeliveryInfo {
+                        delivery_msg_id: id
+                    })
+                ),
+            ]
+        );
     }
 
     #[test]
     fn a_receipt_names_its_message_for_one_report() {
         let receipt = PublishReceipt::from(b"r1".to_vec());
-        let mut delivery = TrackedDelivery::new(Returns {
-            next: PublishedId::Pending(receipt.clone()),
+        let mut delivery = TrackedDelivery::new(Scripted {
+            results: vec![Ok(PublishedId::Pending(receipt.clone()))],
+            ..Default::default()
         });
 
-        let id = delivery.publish_tracked(envelope(), "convo", "m1").unwrap();
+        delivery.publish_tracked(envelope(b"m1"), "convo", "m1");
+        let flushed = delivery.flush();
 
-        assert_eq!(id, None);
-        let message = delivery
-            .take_tracked(&receipt)
-            .expect("m1 under its receipt");
-        assert_eq!(
-            (message.convo_id.as_str(), message.message_id.as_str()),
-            ("convo", "m1")
-        );
+        assert!(flushed.reports.is_empty());
+        assert_eq!(delivery.take_tracked(&receipt), Some(message("m1")));
         assert!(
             delivery.take_tracked(&receipt).is_none(),
             "a repeated report"
         );
-    }
-
-    #[test]
-    fn a_known_id_keeps_nothing() {
-        let id = DeliveryMsgId::from(b"h1".to_vec());
-        let mut delivery = TrackedDelivery::new(Returns {
-            next: PublishedId::Known(id.clone()),
-        });
-
-        assert_eq!(
-            delivery.publish_tracked(envelope(), "convo", "m1").unwrap(),
-            Some(id)
-        );
-        assert!(delivery.pending.is_empty());
     }
 }

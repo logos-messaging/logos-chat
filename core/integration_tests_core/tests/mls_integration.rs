@@ -60,11 +60,12 @@ fn create_group() {
     assert!(!harness.pax().check(&convo_id, M_P1));
 }
 
-/// Saro's add fails once the commit is merged, so its transaction is dropped. His core reloads
-/// the group from the store, and his next message is at the epoch Raya is at.
+/// Saro's store refuses the commit of his add. Nothing the add made goes out: Pax gets no
+/// welcome, and Raya no commit. Saro's core reloads the group from the store, so his next message
+/// is at the epoch Raya is at.
 #[test]
-fn a_failed_add_leaves_the_group_as_the_store_has_it() {
-    const MSG: &[u8] = b"after the failed add";
+fn a_dropped_add_publishes_nothing() {
+    const MSG: &[u8] = b"after the dropped add";
 
     let mut harness = TestHarness::<3>::new(|_, _| {});
     let raya_account = harness.raya().account();
@@ -76,18 +77,82 @@ fn a_failed_add_leaves_the_group_as_the_store_has_it() {
         .expect("saro create group");
     harness.process_until(|h| h.raya().list_all_conversations().unwrap().len() == 1);
 
-    harness.saro().ds().reject_publishes(|_| true);
+    harness.saro().store().refuse_commits(true);
     harness
         .saro()
         .group_add_participants(&convo_id, &[pax_account])
-        .expect_err("the welcome is not published");
-    harness.saro().ds().accept_all_publishes();
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
 
     harness
         .saro()
         .send_content(&convo_id, MSG)
         .expect("saro send");
     harness.process_until(|h| h.raya().check(&convo_id, MSG));
+    assert_eq!(harness.raya().group_signers(&convo_id).unwrap().len(), 2);
+    assert!(harness.pax().list_all_conversations().unwrap().is_empty());
+}
+
+/// Saro's store refuses the commit of his message, and Saro restarts. His next message takes the
+/// message key the store kept unused. The dropped message never went out under it, so Raya reads
+/// the next one.
+#[test]
+fn a_dropped_send_reuses_no_message_key_after_a_restart() {
+    const SARO: usize = 0;
+    const MSG: &[u8] = b"after the restart";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v1(&[raya_account])
+        .expect("saro create group");
+    harness.process_until(|h| h.raya().list_all_conversations().unwrap().len() == 1);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+    harness.restart(SARO);
+
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+}
+
+/// The welcome to Pax fails to publish, after the add has landed. The add reports the failure,
+/// and its commit still reaches Raya.
+#[test]
+fn a_failed_welcome_still_lets_the_commit_out() {
+    let mut harness = TestHarness::<3>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let pax_account = harness.pax().account();
+
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v1(&[raya_account])
+        .expect("saro create group");
+    harness.process_until(|h| h.raya().list_all_conversations().unwrap().len() == 1);
+
+    // The welcome is the add's first publish.
+    let published = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = published.clone();
+    harness.saro().ds().reject_publishes(move |_| {
+        count.set(count.get() + 1);
+        count.get() == 1
+    });
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax_account])
+        .expect_err("the welcome is not published");
+    harness.saro().ds().accept_all_publishes();
+
+    harness.process_until(|h| h.raya().group_signers(&convo_id).unwrap().len() == 3);
+    assert_eq!(published.get(), 2);
 }
 
 /// Saro restarts. Every conversation he created is listed, and only the ones core loads from the

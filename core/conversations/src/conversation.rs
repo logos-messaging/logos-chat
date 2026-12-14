@@ -72,12 +72,14 @@ pub(crate) trait Convo<S: ExternalServices>:
     /// reports what it observed, mirroring [`Self::handle_frame`].
     fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError>;
 
-    /// Takes the id the delivery service learned, after `publish` returned, for the payload
-    /// that carried `message_id`.
+    /// Takes the result of publishing the payload that carried `message_id`: the id the delivery
+    /// service gave it, or `None` when publishing failed. Arrives after the operation that
+    /// published it committed, and publishes nothing.
     fn handle_delivery_report(
         &mut self,
+        cx: &mut ConvoContext<'_, S>,
         message_id: &str,
-        info: &DeliveryInfo,
+        info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError>;
 
     // Defaults below: a conversation overrides only what it uses.

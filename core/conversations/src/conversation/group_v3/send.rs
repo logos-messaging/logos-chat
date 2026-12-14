@@ -1,5 +1,7 @@
 use openmls::framing::MlsMessageOut;
 use sds::StartPoint;
+use std::time::Duration;
+
 use tracing::warn;
 
 use crate::errors::SendError;
@@ -67,19 +69,25 @@ impl GroupV3Convo {
         self.channel.send(cx, packet)
     }
 
-    /// Send our beacon once it is due. A failure is retried on a later tick
-    /// rather than failing the operation that changed the epoch.
+    /// Hands our beacon to delivery once it is due. A failure is reported back and retried on a
+    /// later tick, rather than failing the operation that changed the epoch.
     pub(super) fn send_beacon<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
-        let now = cx.clock.now();
-        let Some(beacon) = self.beacons.due(now) else {
+        let Some(beacon) = self.beacons.due(cx.clock.now()) else {
             return;
         };
-        match self.publish_external(cx, GroupV3External::beacon(beacon.clone())) {
-            Ok(()) => self.beacons.sent(),
-            Err(e) => {
-                warn!(convo = %self.convo_id, error = %e, "beacon not sent");
-                self.beacons.failed(now);
-            }
+        let message_id = beacon_message_id(beacon.epoch);
+        let env = self.external_envelope(GroupV3External::beacon(beacon.clone()));
+        cx.ds.publish_tracked(env, &self.convo_id, &message_id);
+        self.beacons.sending();
+    }
+
+    /// Takes delivery's result for our beacon of `epoch`.
+    pub(super) fn beacon_reported(&mut self, epoch: u64, delivered: bool, now: Duration) {
+        if delivered {
+            self.beacons.delivered(epoch);
+        } else {
+            warn!(convo = %self.convo_id, epoch, "beacon not sent");
+            self.beacons.failed(epoch, now);
         }
     }
 
@@ -90,12 +98,15 @@ impl GroupV3Convo {
         cx: &mut ServiceContext<S>,
         frame: GroupV3External,
     ) -> Result<(), SendError> {
-        let env = AddressedEnvelope::new(
+        Self::publish_envelope(cx, self.external_envelope(frame))
+    }
+
+    fn external_envelope(&self, frame: GroupV3External) -> AddressedEnvelope {
+        AddressedEnvelope::new(
             delivery_address_from_id(&self.convo_id),
             recovery_convo_id(&self.convo_id),
             frame.encode(),
-        );
-        Self::publish_envelope(cx, env)
+        )
     }
 
     pub(super) fn publish_envelope<S: ExternalServices>(
@@ -107,4 +118,14 @@ impl GroupV3Convo {
             .map_err(|e| SendError::Delivery(e.to_string()))
             .map(drop)
     }
+}
+
+/// The id our beacon of `epoch` is tracked under while delivery has it. No SDS message id has a `/`.
+fn beacon_message_id(epoch: u64) -> String {
+    format!("beacon/{epoch}")
+}
+
+/// The epoch of the beacon `message_id` names, if it names one.
+pub(super) fn beacon_epoch(message_id: &str) -> Option<u64> {
+    message_id.strip_prefix("beacon/")?.parse().ok()
 }

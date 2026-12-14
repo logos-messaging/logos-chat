@@ -428,8 +428,9 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
 
     fn handle_delivery_report(
         &mut self,
+        _cx: &mut ConvoContext<'_, S>,
         _message_id: &str,
-        _info: &DeliveryInfo,
+        _info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
         Err(ChatError::UnsupportedFunction(
             self.id().into(),

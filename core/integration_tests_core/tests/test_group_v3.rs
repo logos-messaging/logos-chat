@@ -56,6 +56,28 @@ fn create_group(harness: &mut TestHarness<2>) -> String {
     convo_id
 }
 
+/// Saro's store refuses the commit of his send. Core cannot reload a GroupV3 group from the store,
+/// so it keeps the group as it is in memory, where SDS logged the message. The message goes out at
+/// once, as SDS would resend it anyway.
+#[test]
+fn groupv3_a_message_sent_in_a_dropped_transaction_still_goes_out() {
+    const MSG: &[u8] = b"dropped, then sent";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    // Short of the first tick, so no resend carries it.
+    harness.process(Duration::from_millis(500));
+    assert!(harness.raya().check(&convo_id, MSG));
+}
+
 #[test]
 fn groupv3_repeated_content_gets_distinct_ids() {
     let mut harness = TestHarness::<2>::new(|_, _| {});

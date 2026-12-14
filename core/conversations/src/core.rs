@@ -192,11 +192,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(Namespace::new(DirectV2Convo::TYPE_NAME), &convo_id);
         let created = DirectV2Convo::create(&mut self.services.for_convo(kv), &convo_id, &signers);
-        let convo = Self::commit_new(tx, created)?;
-        self.register_convo(
+        let convo = self.discard_if_failed(Self::commit_new(tx, created))?;
+        let registered = self.register_convo(
             Namespace::new(DirectV2Convo::TYPE_NAME),
             ConvoTypeOwned::Direct(Box::new(convo)),
-        )?;
+        );
+        self.discard_if_failed(registered)?;
+        self.publish()?;
 
         Ok(convo_id)
     }
@@ -216,11 +218,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), &convo_id);
         let created =
             DirectV1Convo::new(&mut self.services.for_convo(kv), convo_id.clone(), &signers);
-        let convo = Self::commit_new(tx, created)?;
-        self.register_convo(
+        let convo = self.discard_if_failed(Self::commit_new(tx, created))?;
+        let registered = self.register_convo(
             Namespace::new(DirectV1Convo::TYPE_NAME),
             ConvoTypeOwned::Direct(Box::new(convo)),
-        )?;
+        );
+        self.discard_if_failed(registered)?;
+        self.publish()?;
 
         Ok(convo_id)
     }
@@ -249,11 +253,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 convo.add_signer(&mut self.services.for_convo(kv), &signers)?;
                 Ok(convo)
             });
-        let convo = Self::commit_new(tx, created)?;
-        self.register_convo(
+        let convo = self.discard_if_failed(Self::commit_new(tx, created))?;
+        let registered = self.register_convo(
             Namespace::new(GroupV1Convo::TYPE_NAME),
             ConvoTypeOwned::Group(Box::new(convo)),
-        )?;
+        );
+        self.discard_if_failed(registered)?;
+        self.publish()?;
 
         Ok(convo_id)
     }
@@ -271,13 +277,15 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let signers = self.get_signers_for_participants(participants)?;
         let tx = KvTransaction::begin(&self.store)?;
         let created = GroupV2Convo::new(&mut self.services, name, desc, &signers);
-        let convo = Self::commit_new(tx, created)?;
+        let convo = self.discard_if_failed(Self::commit_new(tx, created))?;
         let convo_id = convo.id().to_string();
 
-        self.register_convo(
+        let registered = self.register_convo(
             Namespace::new(GroupV2Convo::TYPE_NAME),
             ConvoTypeOwned::Group(Box::new(convo)),
-        )?;
+        );
+        self.discard_if_failed(registered)?;
+        self.publish()?;
 
         Ok(convo_id)
     }
@@ -300,11 +308,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             desc,
             &signers,
         );
-        let convo = Self::commit_new(tx, created)?;
-        self.register_convo(
+        let convo = self.discard_if_failed(Self::commit_new(tx, created))?;
+        let registered = self.register_convo(
             Namespace::new(GroupV3Convo::TYPE_NAME),
             ConvoTypeOwned::Group(Box::new(convo)),
-        )?;
+        );
+        self.discard_if_failed(registered)?;
+        self.publish()?;
 
         Ok(convo_id)
     }
@@ -340,7 +350,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Add Member".into(),
             )),
         };
-        self.reload_if_dropped(convo_id, Self::commit(tx, added))
+        self.settle(convo_id, Self::commit(tx, added))
     }
 
     /// Ask a forked group to re-add us. Returns how many requests went out: 0
@@ -376,7 +386,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(*namespace, convo_id);
         let forced = group_convo.force_readd(&mut self.services.for_convo(kv), signer);
-        self.reload_if_dropped(convo_id, Self::commit(tx, forced))
+        self.settle(convo_id, Self::commit(tx, forced))
     }
 
     fn request_readd(&mut self, convo_id: &str, next_answerer: bool) -> Result<usize, ChatError> {
@@ -396,7 +406,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Re-add".into(),
             )),
         };
-        self.reload_if_dropped(convo_id, Self::commit(tx, requested))
+        self.settle(convo_id, Self::commit(tx, requested))
     }
 
     /// Remove members from an existing group conversation, naming them by
@@ -422,7 +432,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 "Remove Member".into(),
             )),
         };
-        self.reload_if_dropped(convo_id, Self::commit(tx, removed))
+        self.settle(convo_id, Self::commit(tx, removed))
     }
 
     /// Remove every installation of the given participants from a group conversation.
@@ -567,7 +577,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let sent = scoped
             .convo
             .send_content(&mut self.services.for_convo(kv), content);
-        self.reload_if_dropped(convo_id, Self::commit(tx, sent))
+        self.settle(convo_id, Self::commit(tx, sent))
     }
 
     // Decode bytes and send to protocol for processing.
@@ -611,42 +621,44 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 }
                 Ok(joined)
             });
-        if let Some(Joined {
+        let Some(Joined {
             convo,
             class,
             namespace,
             replaces,
-        }) = Self::commit(tx, handled)?
-        {
-            let convo_id = convo.id().to_string();
-            // Cache convos created by InboxV2
-            let convo = match class {
-                ConversationClass::Dm => ConvoTypeOwned::Direct(convo),
-                ConversationClass::Group => ConvoTypeOwned::Group(convo),
-            };
-            // A re-add we asked for: the same conversation, rejoined.
-            if replaces {
-                self.cached_convos
-                    .insert(convo_id.clone(), ScopedConvo { namespace, convo });
-                return Ok(PayloadOutcome::Convo(ConvoOutcome {
-                    convo_id,
-                    observations: vec![
-                        Observation::Rejoined,
-                        Observation::SignersChanged,
-                        // The rejoined group reports its own status from here.
-                        Observation::StatusChanged(ConvoStatus::Healthy),
-                    ],
-                }));
-            }
-            self.register_convo(namespace, convo)?;
-
-            Ok(PayloadOutcome::Inbox(InboxOutcome {
+        }) = self.discard_if_failed(Self::commit(tx, handled))?
+        else {
+            return Ok(PayloadOutcome::Empty);
+        };
+        let convo_id = convo.id().to_string();
+        // Cache convos created by InboxV2
+        let convo = match class {
+            ConversationClass::Dm => ConvoTypeOwned::Direct(convo),
+            ConversationClass::Group => ConvoTypeOwned::Group(convo),
+        };
+        // A re-add we asked for: the same conversation, rejoined.
+        let outcome = if replaces {
+            self.cached_convos
+                .insert(convo_id.clone(), ScopedConvo { namespace, convo });
+            PayloadOutcome::Convo(ConvoOutcome {
+                convo_id,
+                observations: vec![
+                    Observation::Rejoined,
+                    Observation::SignersChanged,
+                    // The rejoined group reports its own status from here.
+                    Observation::StatusChanged(ConvoStatus::Healthy),
+                ],
+            })
+        } else {
+            let registered = self.register_convo(namespace, convo);
+            self.discard_if_failed(registered)?;
+            PayloadOutcome::Inbox(InboxOutcome {
                 new_conversation: crate::NewConversation { convo_id, class },
                 initial: None,
-            }))
-        } else {
-            Ok(PayloadOutcome::Empty)
-        }
+            })
+        };
+        self.publish()?;
+        Ok(outcome)
     }
 
     // Dispatch encrypted payload to its corresponding conversation.
@@ -668,7 +680,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             enc_payload_bytes,
             delivery_info,
         );
-        self.reload_if_dropped(convo_id, Self::commit(tx, handled))
+        self.settle(convo_id, Self::commit(tx, handled))
     }
 
     // Dispatch a payload sent under an additional convo id to the conversation that declared it.
@@ -693,7 +705,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             scoped
                 .convo
                 .handle_additional_payload(&mut self.services.for_convo(kv), tag, payload);
-        self.reload_if_dropped(&convo_id, Self::commit(tx, handled))
+        self.settle(&convo_id, Self::commit(tx, handled))
     }
 
     /// Hands what the delivery service reported under the `receipt` its `publish` returned to the
@@ -712,14 +724,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         else {
             return Ok(());
         };
-        let Some(info) = info else {
-            return Ok(());
-        };
-        self.cached_convos
-            .get_mut(convo_id.as_str())
-            .ok_or_else(|| ChatError::NoConvo(convo_id))?
-            .convo
-            .handle_delivery_report(&message_id, info)
+        self.report(&convo_id, &message_id, info)
     }
 
     pub fn wakeup(&mut self, convo_id: ConversationIdRef) -> Result<PayloadOutcome, ChatError> {
@@ -745,7 +750,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let tx = KvTransaction::begin(&self.store)?;
         let kv = tx.scope(scoped.namespace, convo_id);
         let woken = scoped.convo.wakeup(&mut self.services.for_convo(kv));
-        self.reload_if_dropped(convo_id, Self::commit(tx, woken))
+        let woken = self.reload_if_dropped(convo_id, Self::commit(tx, woken))?;
+        // A wakeup keeps what it observed when a frame it published fails. It has no caller to
+        // retry the frame, and the clients only log a failed wakeup.
+        if let Err(e) = self.publish() {
+            warn!(convo = %convo_id, error = %e, "failed to publish");
+        }
+        Ok(woken)
     }
 
     /// Refuses a join for a conversation core holds, unless the join replaces it. A conversation
@@ -783,8 +794,17 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         Self::commit(tx, created)
     }
 
+    /// Finishes an operation on a cached conversation once its transaction landed or was dropped:
+    /// publishes what the operation held, or recovers from the drop.
+    fn settle<T>(&mut self, convo_id: &str, outcome: Result<T, ChatError>) -> Result<T, ChatError> {
+        let value = self.reload_if_dropped(convo_id, outcome)?;
+        self.publish()?;
+        Ok(value)
+    }
+
     /// Passes an operation's outcome through. A failed operation dropped its transaction, so the
-    /// cached conversation is reloaded from the store, which it may have run ahead of.
+    /// cached conversation is reloaded from the store, which it may have run ahead of, and the
+    /// frames it held are dropped with the transaction.
     fn reload_if_dropped<T>(
         &mut self,
         convo_id: &str,
@@ -793,17 +813,74 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         if outcome.is_err() {
             match self.load_stored(convo_id) {
                 Ok(scoped) => {
+                    self.services.ds.discard();
                     self.cached_convos.insert(convo_id.to_string(), scoped);
                 }
-                // Core cannot load this type yet, so it keeps the cached instance.
-                Err(ChatError::UnsupportedConvoType(_)) => {}
+                // Core cannot load this type yet, so it keeps the cached instance. The drop did not
+                // undo what that instance holds, so its frames still go out.
+                Err(ChatError::UnsupportedConvoType(_)) => {
+                    if let Err(e) = self.publish() {
+                        warn!(convo = %convo_id, error = %e, "failed to publish");
+                    }
+                }
                 Err(e) => {
+                    self.services.ds.discard();
                     warn!(convo = %convo_id, error = %e, "evicting a conversation the store cannot reload");
                     self.cached_convos.remove(convo_id);
                 }
             }
         }
         outcome
+    }
+
+    /// Drops what a create or join held when it fails, so no frame outlives its operation.
+    fn discard_if_failed<T>(&mut self, outcome: Result<T, ChatError>) -> Result<T, ChatError> {
+        if outcome.is_err() {
+            self.services.ds.discard();
+        }
+        outcome
+    }
+
+    /// Publishes what the operation held, now that its transaction has landed, and hands each
+    /// tracked result to its conversation. Fails when an envelope no conversation tracks failed:
+    /// the operation's state has landed, but that frame did not go out.
+    fn publish(&mut self) -> Result<(), ChatError> {
+        let flushed = self.services.ds.flush();
+        for (message, info) in flushed.reports {
+            if let Err(e) = self.report(&message.convo_id, &message.message_id, info.as_ref()) {
+                warn!(convo = %message.convo_id, error = %e, "delivery report failed");
+            }
+        }
+        let mut failures = flushed.failures.into_iter();
+        let Some(first) = failures.next() else {
+            return Ok(());
+        };
+        for e in failures {
+            warn!(error = %e, "failed to publish");
+        }
+        Err(ChatError::Delivery(first.to_string()))
+    }
+
+    /// Hands the result of publishing `message_id` to its conversation, in a transaction of its
+    /// own.
+    fn report(
+        &mut self,
+        convo_id: &str,
+        message_id: &str,
+        info: Option<&DeliveryInfo>,
+    ) -> Result<(), ChatError> {
+        let scoped = self
+            .cached_convos
+            .get_mut(convo_id)
+            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+
+        let tx = KvTransaction::begin(&self.store)?;
+        let kv = tx.scope(scoped.namespace, convo_id);
+        let reported =
+            scoped
+                .convo
+                .handle_delivery_report(&mut self.services.for_convo(kv), message_id, info);
+        self.reload_if_dropped(convo_id, Self::commit(tx, reported))
     }
 
     /// Lists a conversation under its type's name, on the transaction writing its state.
@@ -1052,14 +1129,15 @@ impl<S: ExternalServices> Convo<S> for ConvoTypeOwned<S> {
 
     fn handle_delivery_report(
         &mut self,
+        cx: &mut ConvoContext<'_, S>,
         message_id: &str,
-        info: &DeliveryInfo,
+        info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
         match self {
             ConvoTypeOwned::Group(group_convo) => {
-                group_convo.handle_delivery_report(message_id, info)
+                group_convo.handle_delivery_report(cx, message_id, info)
             }
-            ConvoTypeOwned::Direct(convo) => convo.handle_delivery_report(message_id, info),
+            ConvoTypeOwned::Direct(convo) => convo.handle_delivery_report(cx, message_id, info),
         }
     }
 

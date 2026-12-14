@@ -101,6 +101,25 @@ fn an_idle_member_delivers_its_beacon_once_the_transport_recovers() {
     assert_eq!(saro_signed, vec![1]);
 }
 
+/// The delivery service takes Saro's beacon and later reports that it gave up on it. Saro sends
+/// the beacon again on a later tick.
+#[test]
+fn a_beacon_the_delivery_service_gives_up_on_is_sent_again() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    h.saro().report_delivery_ids_late();
+    let attempts = count_beacons(h.saro().ds(), Rc::new(Cell::new(false)));
+    let raya = [h.raya().account()];
+    h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    assert_eq!(attempts.get(), 1);
+
+    while let Some((receipt, _)) = h.saro().ds().poll_report() {
+        h.saro().handle_delivery_report(&receipt, None).unwrap();
+    }
+    advance(&mut h, Duration::from_secs(2));
+
+    assert_eq!(attempts.get(), 2);
+}
+
 #[test]
 fn a_failed_beacon_does_not_stop_a_join() {
     let mut h = TestHarness::<2>::new(|_, _| {});

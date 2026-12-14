@@ -66,8 +66,10 @@ pub struct Beacons {
     verified: VecDeque<([u8; 32], Vec<u8>)>,
     /// Frames for the next epoch that no current member signed.
     ahead: VecDeque<Vec<u8>>,
-    /// Our own signed beacon, until it is sent.
+    /// Our own signed beacon, until delivery took it.
     outgoing: Option<EpochBeacon>,
+    /// `outgoing` is with delivery, waiting for its result.
+    in_flight: bool,
     retry_in: Duration,
     /// When `outgoing` is next due.
     due_at: Duration,
@@ -88,6 +90,7 @@ impl Beacons {
         self.epoch = Some(epoch);
         self.verified.clear();
         self.outgoing = None;
+        self.in_flight = false;
         self.key = None;
         self.retry_in = FIRST_RETRY;
         self.due_at = Duration::ZERO;
@@ -127,17 +130,37 @@ impl Beacons {
 
     /// Our beacon, if it is waiting and due at `now`.
     pub fn due(&self, now: Duration) -> Option<&EpochBeacon> {
-        self.outgoing.as_ref().filter(|_| now >= self.due_at)
+        self.outgoing
+            .as_ref()
+            .filter(|_| !self.in_flight && now >= self.due_at)
     }
 
-    pub fn sent(&mut self) {
-        self.outgoing = None;
+    /// Our beacon went to delivery. It is not due again unless delivery fails it.
+    pub fn sending(&mut self) {
+        self.in_flight = true;
     }
 
-    /// Sending failed at `now`: back off before the next try.
-    pub fn failed(&mut self, now: Duration) {
+    /// Delivery took our beacon for `epoch`.
+    pub fn delivered(&mut self, epoch: u64) {
+        if self.is_outgoing(epoch) {
+            self.outgoing = None;
+            self.in_flight = false;
+        }
+    }
+
+    /// Delivery failed our beacon for `epoch` at `now`: back off before the next try. A beacon for
+    /// an epoch we have left stays gone.
+    pub fn failed(&mut self, epoch: u64, now: Duration) {
+        if !self.is_outgoing(epoch) {
+            return;
+        }
+        self.in_flight = false;
         self.due_at = now + self.retry_in;
         self.retry_in = (self.retry_in * 2).min(LAST_RETRY);
+    }
+
+    fn is_outgoing(&self, epoch: u64) -> bool {
+        self.outgoing.as_ref().is_some_and(|b| b.epoch == epoch)
     }
 
     fn hold(&mut self, epoch: u64, epoch_id: &str, private: HpkePrivateKey) {
@@ -630,6 +653,48 @@ mod tests {
     /// The ranking with no evidence from an asker.
     fn yields(beacons: &Beacons, ours: &Branch, theirs: &Branch) -> bool {
         beacons.yields(provider().crypto(), "convo-a", &NO_KEYS, ours, theirs, &[])
+    }
+
+    /// Waiting to go out at epoch 3 since time zero.
+    fn outgoing_at_3() -> Beacons {
+        Beacons {
+            outgoing: Some(EpochBeacon {
+                epoch: 3,
+                ..Default::default()
+            }),
+            retry_in: FIRST_RETRY,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_beacon_with_delivery_is_not_due_until_it_fails() {
+        let mut beacons = outgoing_at_3();
+        beacons.sending();
+        assert!(beacons.due(Duration::ZERO).is_none());
+
+        beacons.failed(3, Duration::ZERO);
+        assert!(beacons.due(Duration::ZERO).is_none(), "it backs off");
+        assert!(beacons.due(FIRST_RETRY).is_some());
+    }
+
+    #[test]
+    fn a_delivered_beacon_is_gone() {
+        let mut beacons = outgoing_at_3();
+        beacons.sending();
+        beacons.delivered(3);
+        beacons.failed(3, Duration::ZERO);
+        assert!(beacons.due(LAST_RETRY).is_none());
+    }
+
+    #[test]
+    fn a_failure_for_another_epoch_changes_nothing() {
+        let mut beacons = outgoing_at_3();
+        beacons.sending();
+        beacons.failed(2, Duration::ZERO);
+        assert!(beacons.due(LAST_RETRY).is_none(), "still with delivery");
+        beacons.delivered(2);
+        assert!(beacons.outgoing.is_some());
     }
 
     /// `(branch id, signer)` pairs at epoch 41, each verified.

@@ -145,7 +145,7 @@ flowchart TB
     self.publish()?;                                  // only now does a frame reach the wire
     ```
 
-    Conversations publish through a delivery service that holds every frame until the core releases it, so the order does not rest on each type remembering it. One transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all. A new conversation's record is written in the same transaction as its state, so the list never names a conversation whose state did not land, nor misses one whose state did.
+    Conversations publish through a delivery service that holds every frame until the core releases it, so the order does not rest on each type remembering it. A frame's result reaches its conversation after the commit, as a delivery report: the id the service gave the frame, or a failure. A failed frame that no conversation tracks fails the operation, although the operation's state has landed. A dropped transaction drops its frames as well. The exception is a conversation whose state core cannot reload from the store: the drop leaves that state as it was in memory, and its frames still go out. One transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all. A new conversation's record is written in the same transaction as its state, so the list never names a conversation whose state did not land, nor misses one whose state did.
 
 6. **App features are the app's concern.** libchat persists the state it owns; whatever the app builds on top of the client, the app stores.
 

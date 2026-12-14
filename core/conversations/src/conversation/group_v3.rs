@@ -622,9 +622,14 @@ where
 
     fn handle_delivery_report(
         &mut self,
+        cx: &mut ConvoContext<'_, S>,
         message_id: &str,
-        info: &DeliveryInfo,
+        info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
+        if let Some(epoch) = send::beacon_epoch(message_id) {
+            self.beacon_reported(epoch, info.is_some(), cx.services.clock.now());
+            return Ok(());
+        }
         self.channel.handle_delivery_report(message_id, info)
     }
 

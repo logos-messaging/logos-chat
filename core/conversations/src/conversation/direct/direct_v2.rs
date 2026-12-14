@@ -85,10 +85,11 @@ where
 
     fn handle_delivery_report(
         &mut self,
+        cx: &mut ConvoContext<'_, S>,
         message_id: &str,
-        info: &DeliveryInfo,
+        info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
-        Convo::<S>::handle_delivery_report(&mut self.inner_group, message_id, info)
+        Convo::<S>::handle_delivery_report(&mut self.inner_group, cx, message_id, info)
     }
 }
 

@@ -64,10 +64,7 @@ impl SdsChannel {
             // `Channel::send` always stamps the header.
             lamport_timestamp: record.header.lamport_timestamp.unwrap_or_default(),
         };
-        // SDS resends a logged message, so a failed publish heals as a lost one does.
-        if let Err(e) = self.publish_record(cx, record) {
-            warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-        }
+        self.publish_record(cx, record);
         Ok(start)
     }
 
@@ -123,12 +120,17 @@ impl SdsChannel {
         output
     }
 
-    /// Keeps the id the delivery service learned for `message_id` as its retrieval hint.
+    /// Keeps the id the delivery service gave `message_id` as its retrieval hint. A record that
+    /// failed to publish needs nothing more: SDS resends a logged message, as it does a lost one.
     pub(super) fn handle_delivery_report(
         &mut self,
         message_id: &str,
-        info: &DeliveryInfo,
+        info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
+        let Some(info) = info else {
+            warn!(convo = %self.convo_id, message_id, "failed to publish sds record");
+            return Ok(());
+        };
         self.channel
             .set_retrieval_hint(message_id, info.delivery_msg_id.as_bytes().to_vec())
             .map_err(ChatError::generic)
@@ -161,15 +163,9 @@ impl SdsChannel {
                 },
                 Event::Resend(record) => {
                     observations.push(debug_events::sds_resent(&record));
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-                    }
+                    self.publish_record(cx, record);
                 }
-                Event::Repair(record) => {
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-                    }
-                }
+                Event::Repair(record) => self.publish_record(cx, record),
                 // SDS logs no sync message, so it has no hint to keep.
                 Event::Sync(record) => {
                     let msg = EncryptedSdsMessage::from_record(record);
@@ -237,30 +233,12 @@ impl SdsChannel {
         None
     }
 
-    /// Publishes a record SDS logged, and gives its message the id the delivery service returned
-    /// as its retrieval hint, which later histories name it by. An id the service reports later
-    /// comes through `handle_delivery_report`.
-    fn publish_record<S: ExternalServices>(
-        &mut self,
-        cx: &mut ServiceContext<S>,
-        record: SDSRecord,
-    ) -> Result<(), SendError> {
+    /// Publishes a record SDS logged. The id the delivery service gives it comes back through
+    /// `handle_delivery_report`, as the retrieval hint later histories name it by.
+    fn publish_record<S: ExternalServices>(&self, cx: &mut ServiceContext<S>, record: SDSRecord) {
         let message_id = record.header.message_id.clone();
         let env = EncryptedSdsMessage::from_record(record).into_envelope(self.convo_id.clone());
-        let published = cx
-            .ds
-            .publish_tracked(env, &self.convo_id, &message_id)
-            .map_err(|e| SendError::Delivery(e.to_string()))?;
-
-        let Some(delivery_msg_id) = published else {
-            return Ok(());
-        };
-
-        let hint = delivery_msg_id.as_bytes().to_vec();
-        if let Err(e) = self.channel.set_retrieval_hint(&message_id, hint) {
-            warn!(convo = %self.convo_id, error = %e, "failed to keep the retrieval hint");
-        }
-        Ok(())
+        cx.ds.publish_tracked(env, &self.convo_id, &message_id);
     }
 }
 
