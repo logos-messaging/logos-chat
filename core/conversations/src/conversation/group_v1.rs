@@ -21,7 +21,9 @@ use crate::types::{ConvoMetadata, DebugData};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
     DeliveryInfo, DeliveryService, IdentityProvider,
-    conversation::{ChatError, Convo, ConvoBase, Debuggable, GroupConvo, Identified, Typed},
+    conversation::{
+        ChatError, Convo, ConvoBase, Debuggable, GroupConvo, HasStatus, Identified, Typed,
+    },
     outcomes::{Content, ConvoOutcome, Observation},
     service_traits::KeyPackageProvider,
     types::AddressedEncryptedPayload,
@@ -266,6 +268,8 @@ impl Typed for GroupV1Convo {
         Self::TYPE_NAME
     }
 }
+
+impl HasStatus for GroupV1Convo {}
 
 impl Debuggable for GroupV1Convo {
     fn debug_data(&self) -> DebugData {

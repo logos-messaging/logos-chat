@@ -3,8 +3,8 @@ use crate::identity::SignerKey;
 use crate::{
     ChatError, ConvoMetadata, DebugData, DeliveryInfo, ExternalServices, MessageId, Signer,
     conversation::{
-        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, GroupV1Convo, Identified,
-        Typed,
+        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, GroupV1Convo, HasStatus,
+        Identified, Typed,
     },
     service_context::ServiceContext,
 };
@@ -46,6 +46,8 @@ impl Typed for DirectV1Convo {
         Self::TYPE_NAME
     }
 }
+
+impl HasStatus for DirectV1Convo {}
 
 impl Debuggable for DirectV1Convo {
     fn debug_data(&self) -> DebugData {
