@@ -173,7 +173,7 @@ impl GroupV3Convo {
         Ok((convo, held.is_some()))
     }
 
-    pub(super) fn initialize_group<S: ExternalServices>(
+    fn initialize_group<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
         name: &str,
         desc: &str,
@@ -190,7 +190,7 @@ impl GroupV3Convo {
 
     /// Adds `signers` to a group without deferring the commit.
     /// This is used during startup to initialize the ratchet tree without waiting for consensus.
-    pub(crate) fn add_founding_signers<S: ExternalServices>(
+    fn add_founding_signers<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         signers: &[SignerKey],

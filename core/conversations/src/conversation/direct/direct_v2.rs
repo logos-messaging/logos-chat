@@ -23,9 +23,7 @@ impl DirectV2Convo {
         cx: &mut ServiceContext<S>,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut inner_group = DelegateGroup::initialize_group(cx, "DM", "")?;
-
-        inner_group.add_founding_signers(cx, signers)?;
+        let inner_group = DelegateGroup::new(cx, "DM", "", signers)?;
         Ok(Self { inner_group })
     }
 }
