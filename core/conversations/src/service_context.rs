@@ -1,5 +1,6 @@
 //! Bundles the services a conversation operation needs into one [`ServiceContext`], and adds the
-//! conversation's scope to them for one operation as a [`ConvoContext`].
+//! conversation's scope in the store to them for one operation as a [`ConvoContext`]. The
+//! conversation opens its transactions over that scope, each one a [`ConvoTx`].
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -12,9 +13,10 @@ use crate::clock::Clock;
 use crate::conversation::mls_storage::{MlsAdapter, MlsPersistentPqProvider};
 use crate::errors::ChatError;
 use crate::inbox_v2::MlsIdentityProvider;
-use crate::kv::ScopedKvStore;
+use crate::kv::{KvTransaction, ScopedKvStore};
 use crate::service_traits::AuthService;
 use crate::service_traits::WakeupService;
+use crate::storage::{ConversationMeta, Namespace};
 use crate::tracked_delivery::TrackedDelivery;
 use crate::{ConversationStore, DeliveryService, KvStore, RegistrationService};
 
@@ -94,21 +96,76 @@ impl<S: ExternalServices> ServiceContext<S> {
         MlsPersistentPqProvider::new(&self.crypto, storage)
     }
 
-    /// The context of one operation on the conversation whose scope `kv` is.
-    pub(crate) fn for_convo<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> ConvoContext<'a, S> {
-        ConvoContext { services: self, kv }
+    /// The context of one operation on `convo_id`, whose state lives under `namespace` in `store`.
+    pub(crate) fn for_convo<'a>(
+        &'a mut self,
+        store: &'a mut S::CS,
+        namespace: Namespace,
+        convo_id: &'a str,
+    ) -> ConvoContext<'a, S> {
+        ConvoContext {
+            services: self,
+            store,
+            namespace,
+            convo_id,
+            record: None,
+        }
+    }
+
+    /// The context of one transaction on the conversation whose scope `kv` is.
+    pub(crate) fn in_transaction<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> ConvoTx<'a, S> {
+        ConvoTx { services: self, kv }
     }
 }
 
-/// What one operation on a conversation works with: the services, and its scope in the open
-/// transaction.
+/// What one operation on a conversation works with: the services, and its scope in the store, which
+/// the conversation opens its transactions over.
 pub(crate) struct ConvoContext<'a, S: ExternalServices> {
     pub(crate) services: &'a mut ServiceContext<S>,
-    /// Bound to the conversation's scope for this operation alone.
-    pub(crate) kv: ScopedKvStore<'a>,
+    store: &'a mut S::CS,
+    namespace: Namespace,
+    convo_id: &'a str,
+    /// The type name a new conversation is recorded under once its first transaction lands.
+    record: Option<&'static str>,
 }
 
 impl<S: ExternalServices> ConvoContext<'_, S> {
+    /// Records the new conversation under `type_name` once its first transaction lands, so it is
+    /// listed before anything it publishes.
+    pub(crate) fn recording(mut self, type_name: &'static str) -> Self {
+        self.record = Some(type_name);
+        self
+    }
+
+    /// Runs `op` in a transaction over the conversation's scope, and commits it if `op` succeeds.
+    /// A frame `op` produces goes out only after this returns.
+    pub(crate) fn transaction<T>(
+        &mut self,
+        op: impl FnOnce(&mut ConvoTx<'_, S>) -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let tx = KvTransaction::begin(&*self.store)?;
+        let kv = tx.scope(self.namespace, self.convo_id);
+        let value = op(&mut self.services.in_transaction(kv))?;
+        tx.commit()?;
+        if let Some(type_name) = self.record.take() {
+            self.store.save_conversation(&ConversationMeta {
+                local_convo_id: self.convo_id.to_string(),
+                convo_type: type_name.into(),
+            })?;
+        }
+        Ok(value)
+    }
+}
+
+/// One transaction of an operation on a conversation: the services, and its scope in the open
+/// transaction.
+pub(crate) struct ConvoTx<'a, S: ExternalServices> {
+    pub(crate) services: &'a mut ServiceContext<S>,
+    /// Bound to the conversation's scope for this transaction alone.
+    pub(crate) kv: ScopedKvStore<'a>,
+}
+
+impl<S: ExternalServices> ConvoTx<'_, S> {
     /// The OpenMLS provider for one call, over this conversation's MLS state.
     pub(crate) fn mls(&self) -> MlsPersistentPqProvider<'_> {
         self.services.mls(MlsAdapter::Convo(self.kv))

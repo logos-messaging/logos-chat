@@ -216,3 +216,33 @@ fn burst_delivered_out_of_order_is_read_whole() {
     read.sort();
     assert_eq!(read, sent);
 }
+
+/// Saro's store refuses the commit of his message, and Saro restarts. His new core loads the group
+/// from the store. A message key that went out is not used again, so Raya reads his next message.
+#[test]
+fn a_dropped_send_reuses_no_message_key_after_a_restart() {
+    const SARO: usize = 0;
+    const MSG: &[u8] = b"after the restart";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v1(&[raya_account])
+        .expect("saro create group");
+    harness.process_until(|h| h.raya().convo_count() == 1);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+    harness.restart(SARO);
+
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+}

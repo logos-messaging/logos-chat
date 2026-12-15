@@ -3,8 +3,7 @@ use crate::identity::SignerKey;
 use crate::{
     ChatError, ConvoMetadata, DebugData, DeliveryInfo, ExternalServices, MessageId, Signer,
     conversation::{
-        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, GroupV1Convo, HasStatus,
-        Identified, Typed,
+        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupV1Convo, HasStatus, Identified, Typed,
     },
     service_context::ConvoContext,
 };
@@ -26,8 +25,7 @@ impl DirectV1Convo {
         convo_id: String,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut inner_group = DelegateGroup::new(cx, convo_id)?;
-        inner_group.add_signer(cx, members)?;
+        let inner_group = DelegateGroup::create(cx, convo_id, members)?;
         Ok(Self { inner_group })
     }
 }

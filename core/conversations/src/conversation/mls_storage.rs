@@ -693,8 +693,8 @@ pub(crate) enum MlsStorageError {
     MissingProposal,
 }
 
-/// The OpenMLS provider for one operation. Its MLS state goes into the store, and lands when the
-/// operation's transaction commits.
+/// The OpenMLS provider for one transaction. Its MLS state goes into the store, and lands when that
+/// transaction commits.
 pub(crate) struct MlsPersistentPqProvider<'a> {
     crypto: &'a LibcruxCryptoProvider,
     storage: MlsAdapter<'a>,

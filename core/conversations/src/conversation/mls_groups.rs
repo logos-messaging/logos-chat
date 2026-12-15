@@ -13,7 +13,7 @@ use crate::{
         },
     },
     errors::TypeConversionError,
-    service_context::ConvoContext,
+    service_context::ConvoTx,
 };
 
 pub trait HasMlsConvo {
@@ -100,7 +100,7 @@ pub fn sender_ratchet_config() -> SenderRatchetConfiguration {
 
 /// Creates the MLS group `group_id` names, its state in `cx.kv`.
 pub fn create_group<S: ExternalServices>(
-    cx: &mut ConvoContext<'_, S>,
+    cx: &mut ConvoTx<'_, S>,
     group_id: GroupId,
     name: &str,
     desc: &str,

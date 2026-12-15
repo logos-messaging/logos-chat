@@ -14,6 +14,7 @@ pub struct MemStore {
     installation: Option<StoredInstallation>,
     kv: RefCell<Kv>,
     tx_open: Cell<bool>,
+    refuse_commits: Cell<bool>,
 }
 
 impl MemStore {
@@ -23,7 +24,13 @@ impl MemStore {
             installation: None,
             kv: RefCell::new(Kv::new()),
             tx_open: Cell::new(false),
+            refuse_commits: Cell::new(false),
         }
+    }
+
+    /// Makes every commit fail and keep nothing, until called with `false`.
+    pub fn refuse_commits(&self, refuse: bool) {
+        self.refuse_commits.set(refuse);
     }
 }
 
@@ -135,6 +142,9 @@ impl KvTx for MemKvTx<'_> {
     }
 
     fn commit(self: Box<Self>) -> Result<(), StorageError> {
+        if self.store.refuse_commits.get() {
+            return Err(StorageError::Database("commit refused by the test".into()));
+        }
         *self.store.kv.borrow_mut() = self.staged.take();
         Ok(())
     }
