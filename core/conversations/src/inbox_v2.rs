@@ -22,7 +22,7 @@ use crate::DeliveryService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
-use crate::conversation::{GroupConvo, GroupV3Convo};
+use crate::conversation::{GroupConvo, GroupV3Convo, Identified as _};
 use crate::outcomes::ConversationClass;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::utils::{blake2b_hex, hash_size};
@@ -143,6 +143,49 @@ pub(crate) struct Joined<S: ExternalServices> {
     pub(crate) replaces: bool,
 }
 
+/// A conversation an invite joins, kept as its own type until the transaction holding it lands.
+struct Joining {
+    convo: JoiningConvo,
+    class: ConversationClass,
+    namespace: Namespace,
+    replaces: bool,
+}
+
+enum JoiningConvo {
+    GroupV1(Box<GroupV1Convo>),
+    GroupV2(Box<GroupV2Convo>),
+    GroupV3(Box<GroupV3Convo>),
+}
+
+impl Joining {
+    fn convo_id(&self) -> &str {
+        match &self.convo {
+            JoiningConvo::GroupV1(convo) => convo.id(),
+            JoiningConvo::GroupV2(convo) => convo.id(),
+            JoiningConvo::GroupV3(convo) => convo.id(),
+        }
+    }
+
+    /// The joined conversation, once the transaction holding it has landed. A GroupV3 group
+    /// publishes what its join queued, its beacon.
+    fn landed<S: ExternalServices>(self, cx: &mut ServiceContext<S>) -> Joined<S> {
+        let convo: Box<dyn GroupConvo<S>> = match self.convo {
+            JoiningConvo::GroupV1(convo) => convo,
+            JoiningConvo::GroupV2(convo) => convo,
+            JoiningConvo::GroupV3(mut convo) => {
+                convo.publish_queued(cx);
+                convo
+            }
+        };
+        Joined {
+            convo,
+            class: self.class,
+            namespace: self.namespace,
+            replaces: self.replaces,
+        }
+    }
+}
+
 /// A PQ focused Conversation initializer.
 /// InboxV2 is signer-scoped: it receives invites under this installation's
 /// signer id (the hex of the signer's verifying key), supporting PQ based
@@ -195,24 +238,25 @@ impl InboxV2 {
     /// so it is `Dm`; `InviteType::GroupV2` is a real group.
     ///
     /// `held` names the namespace of a conversation this installation already holds under an id,
-    /// so a re-add joins in the scope of the conversation it replaces. `admit` may refuse the
-    /// join, which then lands nothing.
+    /// so a re-add joins in the scope of the conversation it replaces. `admit` gets the joined
+    /// conversation's id and whether it replaces one held, and may refuse the join, which then
+    /// lands nothing.
     #[instrument(name = "inboxV2.handle_frame", skip_all, fields(user_id = %service_ctx.mls_identity.display_name()))]
     pub fn handle_frame<S: ExternalServices>(
         &self,
         service_ctx: &mut ServiceContext<S>,
         store: &S::CS,
         held: &dyn Fn(&str) -> Option<Namespace>,
-        admit: &dyn Fn(&Joined<S>) -> Result<(), ChatError>,
+        admit: &dyn Fn(&str, bool) -> Result<(), ChatError>,
         payload_bytes: &[u8],
     ) -> Result<Option<Joined<S>>, ChatError> {
         let tx = KvTransaction::begin(store)?;
-        let joined = self.join(service_ctx, &tx, held, payload_bytes)?;
-        if let Some(joined) = &joined {
-            admit(joined)?;
-        }
+        let Some(joining) = self.join(service_ctx, &tx, held, payload_bytes)? else {
+            return Ok(None);
+        };
+        admit(joining.convo_id(), joining.replaces)?;
         tx.commit()?;
-        Ok(joined)
+        Ok(Some(joining.landed(service_ctx)))
     }
 
     fn join<S: ExternalServices>(
@@ -221,7 +265,7 @@ impl InboxV2 {
         tx: &KvTransaction<'_>,
         held: &dyn Fn(&str) -> Option<Namespace>,
         payload_bytes: &[u8],
-    ) -> Result<Option<Joined<S>>, ChatError> {
+    ) -> Result<Option<Joining>, ChatError> {
         // On a broadcast transport the inbox address also receives traffic
         // that isn't an invite (or that prost decodes into an empty frame).
         // Treat anything we can't interpret as "not for us" and skip it,
@@ -236,8 +280,8 @@ impl InboxV2 {
         match payload {
             InviteType::GroupV1(inv) => {
                 let (convo, namespace) = self.handle_heavy_invite(service_ctx, tx, held, inv)?;
-                Ok(Some(Joined {
-                    convo: Box::new(convo),
+                Ok(Some(Joining {
+                    convo: JoiningConvo::GroupV1(Box::new(convo)),
                     class: ConversationClass::Dm,
                     namespace,
                     replaces: false,
@@ -249,8 +293,8 @@ impl InboxV2 {
                     MemberWelcome::decode(welcome_bytes.as_slice()).map_err(ChatError::generic)?;
                 let convo =
                     GroupV2Convo::new_from_welcome(service_ctx, self.key_packages(tx), &mw)?;
-                Ok(Some(Joined {
-                    convo: Box::new(convo),
+                Ok(Some(Joining {
+                    convo: JoiningConvo::GroupV2(Box::new(convo)),
                     class: ConversationClass::Group,
                     namespace: Namespace::new(GroupV2Convo::TYPE_NAME),
                     replaces: false,
@@ -274,8 +318,8 @@ impl InboxV2 {
                     processed,
                     start,
                 )?;
-                Ok(Some(Joined {
-                    convo: Box::new(convo),
+                Ok(Some(Joining {
+                    convo: JoiningConvo::GroupV3(Box::new(convo)),
                     class: ConversationClass::Group,
                     namespace,
                     replaces,

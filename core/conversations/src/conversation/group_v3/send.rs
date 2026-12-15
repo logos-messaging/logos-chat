@@ -96,7 +96,7 @@ impl GroupV3Convo {
     /// Publishes the queued frames in order, then our beacon if it is due. Call once the
     /// transaction they came from has committed. A failure warns and moves on: SDS resends a
     /// logged record, as it does a lost one.
-    pub(super) fn publish_queued<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+    pub(crate) fn publish_queued<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         for frame in std::mem::take(&mut self.outbox) {
             let published = match frame {
                 Outgoing::Logged(record) => self.channel.publish_record(cx, record),

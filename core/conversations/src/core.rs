@@ -586,7 +586,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let additional = &self.additional_convo_ids;
         let store = &self.store;
         let held = |convo_id: &str| cached.get(convo_id).map(|scoped| scoped.namespace);
-        let admit = |joined: &Joined<S>| Self::refuse_listed(cached, additional, store, joined);
+        let admit = |convo_id: &str, replaces: bool| {
+            Self::refuse_listed(cached, additional, store, convo_id, replaces)
+        };
         if let Some(Joined {
             convo,
             class,
@@ -737,13 +739,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         cached: &HashMap<String, ScopedConvo<S>>,
         additional: &HashMap<ConversationId, (ConversationId, PayloadTag)>,
         store: &S::CS,
-        joined: &Joined<S>,
+        convo_id: &str,
+        replaces: bool,
     ) -> Result<(), ChatError> {
-        let convo_id = joined.convo.id();
         let listed = cached.contains_key(convo_id)
             || additional.contains_key(convo_id)
             || store.has_conversation(convo_id)?;
-        if listed && !joined.replaces {
+        if listed && !replaces {
             return Err(ChatError::generic(
                 "a welcome for a conversation this client already lists",
             ));
