@@ -198,14 +198,14 @@ impl SdsChannel {
                     ));
                     to_fetch.extend(fetchable(missing_dependencies));
                 }
-                // Another member's sync names messages this member lacks. Without fetching them
-                // here, a commit lost here is noticed only when a content message names it. With
-                // concurrent commits none does, so the finalize timer fires first and this member
-                // finalizes another commit: a fork.
-                // TODO: this relies on another member syncing before the finalize timer fires. The
-                // member that lacks a commit tends to sync first, and each sync restarts the
-                // others' quiet timers, so in a small group none may sync in time. A sync soon
-                // after receiving a commit, sent by about k of N members, would bound that.
+                // When two commits are made at the same time and we lose one, only a peer's sync
+                // can tell us about it, because no other message points to it in time. So we fetch
+                // what the sync names. Otherwise we finalize a different commit than the rest of
+                // the group, and that is a fork.
+                // TODO: this works only if a peer syncs before the finalize timer fires, and a
+                // small group doesn't guarantee that. Sending a sync soon after a commit arrives
+                // would close the gap.
+
                 Event::SyncNamesMissing {
                     missing_dependencies,
                     ..
