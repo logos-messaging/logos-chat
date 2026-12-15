@@ -53,6 +53,12 @@ pub enum ChatError {
     // Used when a core function is called with a convo_id which is unsupported
     #[error("convo:{0} does not support {1}")]
     UnsupportedFunction(ConversationId, String),
+    #[error("convo:{convo_id} cannot {op} while {state}")]
+    NotAllowedInState {
+        convo_id: ConversationId,
+        op: &'static str,
+        state: &'static str,
+    },
     // Removal outcomes, surfaced to the UI as-is.
     #[error("you can't remove yourself from a group")]
     CannotRemoveSelf,

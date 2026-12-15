@@ -4,14 +4,14 @@
 use openmls::framing::ProtocolMessage;
 use openmls::group::ProcessMessageError;
 
-use super::GroupV3Convo;
+use super::GroupV3ConvoData;
 use crate::Content;
 use crate::conversation::ConvoBase;
 use crate::conversation::mls_trace::record::{self, Why};
 use crate::conversation::mls_trace::{Heard, unable_to_decrypt};
 
 /// Records the epoch `convo` is in.
-pub(super) fn epoch(convo: &GroupV3Convo) {
+pub(super) fn epoch(convo: &GroupV3ConvoData) {
     if !record::enabled() {
         return;
     }
@@ -26,14 +26,14 @@ pub(super) fn epoch(convo: &GroupV3Convo) {
 }
 
 /// Records that `convo` sent message `message_id` in its current epoch.
-pub(super) fn sent(convo: &GroupV3Convo, message_id: &str) {
+pub(super) fn sent(convo: &GroupV3ConvoData, message_id: &str) {
     record::sent(message_id, convo.mls_group.epoch().as_u64());
 }
 
 /// The incoming message `message_id`, as the records need it. `None` when
 /// tracing is off or the message is for another group.
 pub(super) fn heard(
-    convo: &GroupV3Convo,
+    convo: &GroupV3ConvoData,
     message_id: &str,
     message: &ProtocolMessage,
 ) -> Option<Heard> {
