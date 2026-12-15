@@ -25,11 +25,8 @@ use de_mls::{
 use hashgraph_like_consensus::signing::EthereumConsensusSigner;
 use openmls::extensions::{Extension, Extensions, UnknownExtension};
 use openmls::group::MlsGroupCreateConfig;
-use openmls::prelude::tls_codec::{Deserialize as _, DeserializeBytes as _};
-use openmls::prelude::{
-    KeyPackageBundle, KeyPackageIn, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider as _,
-    ProtocolVersion,
-};
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::{KeyPackageBundle, KeyPackageIn, OpenMlsProvider as _, ProtocolVersion};
 use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use std::collections::{HashMap, HashSet};
@@ -44,7 +41,7 @@ use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::{
     ConversationIdRef, ConvoContext, ExternalServices, MessageId, ServiceContext,
 };
-use crate::inbox_v2::MlsEphemeralPqProvider;
+use crate::inbox_v2::{InboxV2, MlsEphemeralPqProvider};
 use crate::{
     ConvoOutcome, DeliveryInfo, DeliveryService, Observation, RegistrationService,
     conversation::{
@@ -302,13 +299,7 @@ impl GroupV2Convo {
         key_packages: KeyPackages<'_>,
         welcome_bytes: &[u8],
     ) -> Result<(), ChatError> {
-        let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(welcome_bytes)?;
-        let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
-            return Err(ChatError::ProtocolExpectation(
-                "something else",
-                "Welcome".into(),
-            ));
-        };
+        let welcome = InboxV2::parse_heavy_welcome(welcome_bytes)?;
         for secrets in welcome.secrets() {
             let hash_ref = secrets.new_member();
             if let Some(bundle) = key_packages

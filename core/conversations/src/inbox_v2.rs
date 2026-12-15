@@ -143,49 +143,6 @@ pub(crate) struct Joined<S: ExternalServices> {
     pub(crate) replaces: bool,
 }
 
-/// A conversation an invite joins, kept as its own type until the transaction holding it lands.
-struct Joining {
-    convo: JoiningConvo,
-    class: ConversationClass,
-    namespace: Namespace,
-    replaces: bool,
-}
-
-enum JoiningConvo {
-    GroupV1(Box<GroupV1Convo>),
-    GroupV2(Box<GroupV2Convo>),
-    GroupV3(Box<GroupV3Convo>),
-}
-
-impl Joining {
-    fn convo_id(&self) -> &str {
-        match &self.convo {
-            JoiningConvo::GroupV1(convo) => convo.id(),
-            JoiningConvo::GroupV2(convo) => convo.id(),
-            JoiningConvo::GroupV3(convo) => convo.id(),
-        }
-    }
-
-    /// The joined conversation, once the transaction holding it has landed. A GroupV3 group
-    /// publishes what its join queued, its beacon.
-    fn landed<S: ExternalServices>(self, cx: &mut ServiceContext<S>) -> Joined<S> {
-        let convo: Box<dyn GroupConvo<S>> = match self.convo {
-            JoiningConvo::GroupV1(convo) => convo,
-            JoiningConvo::GroupV2(convo) => convo,
-            JoiningConvo::GroupV3(mut convo) => {
-                convo.publish_queued(cx);
-                convo
-            }
-        };
-        Joined {
-            convo,
-            class: self.class,
-            namespace: self.namespace,
-            replaces: self.replaces,
-        }
-    }
-}
-
 /// A PQ focused Conversation initializer.
 /// InboxV2 is signer-scoped: it receives invites under this installation's
 /// signer id (the hex of the signer's verifying key), supporting PQ based
@@ -250,22 +207,6 @@ impl InboxV2 {
         admit: &dyn Fn(&str, bool) -> Result<(), ChatError>,
         payload_bytes: &[u8],
     ) -> Result<Option<Joined<S>>, ChatError> {
-        let tx = KvTransaction::begin(store)?;
-        let Some(joining) = self.join(service_ctx, &tx, held, payload_bytes)? else {
-            return Ok(None);
-        };
-        admit(joining.convo_id(), joining.replaces)?;
-        tx.commit()?;
-        Ok(Some(joining.landed(service_ctx)))
-    }
-
-    fn join<S: ExternalServices>(
-        &self,
-        service_ctx: &mut ServiceContext<S>,
-        tx: &KvTransaction<'_>,
-        held: &dyn Fn(&str) -> Option<Namespace>,
-        payload_bytes: &[u8],
-    ) -> Result<Option<Joining>, ChatError> {
         // On a broadcast transport the inbox address also receives traffic
         // that isn't an invite (or that prost decodes into an empty frame).
         // Treat anything we can't interpret as "not for us" and skip it,
@@ -277,11 +218,14 @@ impl InboxV2 {
             return Ok(None);
         };
 
+        let tx = KvTransaction::begin(store)?;
         match payload {
             InviteType::GroupV1(inv) => {
-                let (convo, namespace) = self.handle_heavy_invite(service_ctx, tx, held, inv)?;
-                Ok(Some(Joining {
-                    convo: JoiningConvo::GroupV1(Box::new(convo)),
+                let (convo, namespace) = self.handle_heavy_invite(service_ctx, &tx, held, inv)?;
+                admit(convo.id(), false)?;
+                tx.commit()?;
+                Ok(Some(Joined {
+                    convo: Box::new(convo),
                     class: ConversationClass::Dm,
                     namespace,
                     replaces: false,
@@ -292,9 +236,11 @@ impl InboxV2 {
                 let mw =
                     MemberWelcome::decode(welcome_bytes.as_slice()).map_err(ChatError::generic)?;
                 let convo =
-                    GroupV2Convo::new_from_welcome(service_ctx, self.key_packages(tx), &mw)?;
-                Ok(Some(Joining {
-                    convo: JoiningConvo::GroupV2(Box::new(convo)),
+                    GroupV2Convo::new_from_welcome(service_ctx, self.key_packages(&tx), &mw)?;
+                admit(convo.id(), false)?;
+                tx.commit()?;
+                Ok(Some(Joined {
+                    convo: Box::new(convo),
                     class: ConversationClass::Group,
                     namespace: Namespace::new(GroupV2Convo::TYPE_NAME),
                     replaces: false,
@@ -302,24 +248,32 @@ impl InboxV2 {
             }
             InviteType::GroupV3(invite) => {
                 info!("Process V3 WelcomeMessage");
-                let welcome = self.parse_heavy_welcome(&invite.welcome_bytes)?;
+                let welcome = Self::parse_heavy_welcome(&invite.welcome_bytes)?;
                 let start = StartPoint {
                     message_id: invite.commit_message_id,
                     lamport_timestamp: invite.commit_lamport_timestamp,
                 };
                 let processed =
-                    GroupV3Convo::process_welcome(service_ctx, self.key_packages(tx), welcome)?;
+                    GroupV3Convo::process_welcome(service_ctx, self.key_packages(&tx), welcome)?;
                 let convo_id =
                     GroupV3Convo::convo_id_for(processed.unverified_group_info().group_id());
-                let (namespace, kv) =
-                    join_scope(tx, held, Namespace::new(GroupV3Convo::TYPE_NAME), &convo_id)?;
-                let (convo, replaces) = GroupV3Convo::new_from_welcome(
+                let (namespace, kv) = join_scope(
+                    &tx,
+                    held,
+                    Namespace::new(GroupV3Convo::TYPE_NAME),
+                    &convo_id,
+                )?;
+                let (mut convo, replaces) = GroupV3Convo::new_from_welcome(
                     &mut service_ctx.in_transaction(kv),
                     processed,
                     start,
                 )?;
-                Ok(Some(Joining {
-                    convo: JoiningConvo::GroupV3(Box::new(convo)),
+                admit(convo.id(), replaces)?;
+                tx.commit()?;
+                // The join queued its beacon.
+                convo.publish_queued(service_ctx);
+                Ok(Some(Joined {
+                    convo: Box::new(convo),
                     class: ConversationClass::Group,
                     namespace,
                     replaces,
@@ -359,7 +313,7 @@ impl InboxV2 {
         ))
     }
 
-    fn parse_heavy_welcome(&self, welcome_bytes: &[u8]) -> Result<Welcome, ChatError> {
+    pub(crate) fn parse_heavy_welcome(welcome_bytes: &[u8]) -> Result<Welcome, ChatError> {
         let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(welcome_bytes)?;
 
         let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
