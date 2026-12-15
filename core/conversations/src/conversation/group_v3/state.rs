@@ -11,7 +11,6 @@
 //! - `Gv3States::dispatch` is the only way to run an op.
 //! - Sync is not a state: it is read from `GroupV3ConvoData::sync`, and a change
 //!   is offered to the current state after every op.
-//! - No state overrides an op yet, so every call behaves as it did before.
 
 mod defaults;
 mod forked;
@@ -60,16 +59,11 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
         _cx: &mut ServiceContext<S>,
         _content: &[u8],
     ) -> Result<StateUpdate<MessageId>, ChatError> {
-        Err(self.refuse(data, "send_content"))
-    }
-
-    /// The error for an op this state does not support.
-    fn refuse(&self, data: &GroupV3ConvoData, op: &'static str) -> ChatError {
-        ChatError::NotAllowedInState {
+        Err(ChatError::NotAllowedInState {
             convo_id: data.convo_id.clone(),
-            op,
+            op: "send_content",
             state: self.name(),
-        }
+        })
     }
 }
 
@@ -96,22 +90,11 @@ impl<T> StateUpdate<T> {
     fn stay(value: T) -> Self {
         Self { value, next: None }
     }
-
-    // No op moves the state yet; only sync changes do.
-    #[allow(dead_code)]
-    fn to(next: Gv3States, value: T) -> Self {
-        Self {
-            value,
-            next: Some(next),
-        }
-    }
 }
 
 #[derive(PartialEq)]
 pub(super) enum Gv3States {
     Idle(IdleState),
-    // Nothing moves here yet: Idle does not react to a fork.
-    #[allow(dead_code)]
     Forked(ForkedState),
 }
 
