@@ -153,15 +153,8 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// Submit the local account's MLS KeyPackage to the registration service.
     /// Idempotent on the server side (registries that retain history will keep
     /// the most recent N submissions; older entries are pruned).
-    ///
-    /// Submitted only once the transaction holding its private keys has landed, so the registry
-    /// never serves a package whose welcome this installation could not open.
     pub fn register_keypackage(&mut self) -> Result<(), ChatError> {
-        let key_package = self.pq_inbox.mint_keypackage(&self.services, &self.store)?;
-        self.services
-            .registry
-            .register(&self.services.mls_identity, key_package)
-            .map_err(ChatError::generic)
+        self.pq_inbox.register(&mut self.services, &self.store)
     }
 
     pub fn create_direct_convo(

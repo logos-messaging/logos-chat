@@ -19,6 +19,7 @@ pub(crate) use mls_provider::MlsEphemeralPqProvider;
 
 use crate::ChatError;
 use crate::DeliveryService;
+use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
@@ -168,22 +169,28 @@ impl InboxV2 {
         })
     }
 
-    /// This installation's MLS KeyPackage, returned serialized once the transaction storing the
-    /// private keys it commits to has landed, so the package is never registered before them.
-    // TODO: publishes a single key package per installation. The intended
-    // design is a pool of one-time key packages (the registry pops one per
-    // fetch, the client replenishes) with the last-resort key package as the
-    // exhaustion fallback rather than the primary; that needs pop/claim
-    // semantics in the registry service. Tracked in #169.
-    pub fn mint_keypackage<S: ExternalServices>(
+    /// Submit MlsKeypackage to registration service, once the transaction storing the private keys
+    /// it commits to has landed, so the registry never serves a package whose welcome this
+    /// installation could not open.
+    pub fn register<S: ExternalServices>(
         &self,
-        cx: &ServiceContext<S>,
+        cx: &mut ServiceContext<S>,
         store: &S::CS,
-    ) -> Result<Vec<u8>, ChatError> {
+    ) -> Result<(), ChatError> {
         let tx = KvTransaction::begin(store)?;
-        let key_package = self.create_keypackage(cx, &tx)?.tls_serialize_detached()?;
+        let keypackage_bytes = self.create_keypackage(cx, &tx)?.tls_serialize_detached()?;
         tx.commit()?;
-        Ok(key_package)
+
+        // TODO: publishes a single key package per installation. The intended
+        // design is a pool of one-time key packages (the registry pops one per
+        // fetch, the client replenishes) with the last-resort key package as the
+        // exhaustion fallback rather than the primary; that needs pop/claim
+        // semantics in the registry service. Tracked in #169.
+        cx.registry
+            .register(&cx.mls_identity, keypackage_bytes)
+            .map_err(ChatError::generic)?;
+
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
