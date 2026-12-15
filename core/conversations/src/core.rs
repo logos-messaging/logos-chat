@@ -287,15 +287,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo_id: &str,
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
-        let scoped = self
-            .cached_convos
-            .get_mut(convo_id)
-            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+        let (convo, mut cx) = self.cached_mut(convo_id)?;
 
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        match &mut scoped.convo {
+        match convo {
             ConvoTypeOwned::Group(group_convo) => group_convo.add_signer(&mut cx, members),
             ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
                 convo.id().into(),
@@ -326,30 +320,18 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo_id: &str,
         signer: SignerRef,
     ) -> Result<(), ChatError> {
-        let Some(ScopedConvo {
-            namespace,
-            convo: ConvoTypeOwned::Group(group_convo),
-        }) = self.cached_convos.get_mut(convo_id)
-        else {
-            return Err(ChatError::NoConvo(convo_id.to_string()));
-        };
-
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, *namespace, convo_id);
-        group_convo.force_readd(&mut cx, signer)
+        match self.cached_mut(convo_id)? {
+            (ConvoTypeOwned::Group(group_convo), mut cx) => {
+                group_convo.force_readd(&mut cx, signer)
+            }
+            _ => Err(ChatError::NoConvo(convo_id.to_string())),
+        }
     }
 
     fn request_readd(&mut self, convo_id: &str, next_answerer: bool) -> Result<usize, ChatError> {
-        let scoped = self
-            .cached_convos
-            .get_mut(convo_id)
-            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+        let (convo, mut cx) = self.cached_mut(convo_id)?;
 
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        match &mut scoped.convo {
+        match convo {
             ConvoTypeOwned::Group(group_convo) => group_convo.request_readd(&mut cx, next_answerer),
             ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
                 convo.id().into(),
@@ -365,17 +347,11 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo_id: &str,
         signers: &[SignerRef],
     ) -> Result<(), ChatError> {
-        let scoped = self
-            .cached_convos
-            .get_mut(convo_id)
-            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+        let (convo, mut cx) = self.cached_mut(convo_id)?;
 
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        match &mut scoped.convo {
+        match convo {
             ConvoTypeOwned::Group(group_convo) => group_convo.remove_signer(&mut cx, signers),
-            ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
+            ConvoTypeOwned::Direct(_) => Err(ChatError::UnsupportedFunction(
                 convo.id().into(),
                 "Remove Member".into(),
             )),
@@ -531,19 +507,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// id assigned to the message so later acknowledgements can be matched to
     /// it.
     pub fn send_content(&mut self, convo_id: &str, content: &[u8]) -> Result<MessageId, ChatError> {
-        let mut loaded;
-        let scoped = match self.cached_convos.get_mut(convo_id) {
-            Some(scoped) => scoped,
-            None => {
-                loaded = Self::load_convo(&mut self.services, &self.store, convo_id)?;
-                &mut loaded
-            }
-        };
-
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        scoped.convo.send_content(&mut cx, content)
+        self.with_convo(convo_id, |convo, cx| convo.send_content(cx, content))
     }
 
     // Decode bytes and send to protocol for processing.
@@ -633,21 +597,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         enc_payload_bytes: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
-        let mut loaded;
-        let scoped = match self.cached_convos.get_mut(convo_id) {
-            Some(scoped) => scoped,
-            None => {
-                loaded = Self::load_convo(&mut self.services, &self.store, convo_id)?;
-                &mut loaded
-            }
-        };
-
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        scoped
-            .convo
-            .handle_payload(&mut cx, enc_payload_bytes, delivery_info)
+        self.with_convo(convo_id, |convo, cx| {
+            convo.handle_payload(cx, enc_payload_bytes, delivery_info)
+        })
     }
 
     // Dispatch a payload sent under an additional convo id to the conversation that declared it.
@@ -715,14 +667,8 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
 
     // Dispatch encrypted payload to its corresponding conversation
     fn wakeup_convo(&mut self, convo_id: ConversationIdRef) -> Result<ConvoOutcome, ChatError> {
-        let Some(scoped) = self.cached_convos.get_mut(convo_id) else {
-            return Err(ChatError::generic("No Convo Found"));
-        };
-
-        let mut cx = self
-            .services
-            .for_convo(&mut self.store, scoped.namespace, convo_id);
-        scoped.convo.wakeup(&mut cx)
+        let (convo, mut cx) = self.cached_mut(convo_id)?;
+        convo.wakeup(&mut cx)
     }
 
     /// Refuses a join for a conversation this client lists, unless the join replaces it. A
@@ -789,6 +735,42 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 .insert(id, (convo_id.to_string(), tag));
         }
         Ok(())
+    }
+
+    /// A conversation core holds, with the context its operations run in.
+    fn cached_mut<'c>(
+        &'c mut self,
+        convo_id: &'c str,
+    ) -> Result<(&'c mut ConvoTypeOwned<S>, ConvoContext<'c, S>), ChatError> {
+        let scoped = self
+            .cached_convos
+            .get_mut(convo_id)
+            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+        let cx = self
+            .services
+            .for_convo(&mut self.store, scoped.namespace, convo_id);
+        Ok((&mut scoped.convo, cx))
+    }
+
+    /// Runs `op` on a conversation core holds, or else on the one its record loads.
+    fn with_convo<T>(
+        &mut self,
+        convo_id: &str,
+        op: impl FnOnce(&mut ConvoTypeOwned<S>, &mut ConvoContext<'_, S>) -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let mut loaded;
+        let scoped = match self.cached_convos.get_mut(convo_id) {
+            Some(scoped) => scoped,
+            None => {
+                loaded = Self::load_convo(&mut self.services, &self.store, convo_id)?;
+                &mut loaded
+            }
+        };
+
+        let mut cx = self
+            .services
+            .for_convo(&mut self.store, scoped.namespace, convo_id);
+        op(&mut scoped.convo, &mut cx)
     }
 
     /// Convo ids and additional convo ids share one id space.
