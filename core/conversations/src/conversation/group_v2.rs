@@ -47,7 +47,9 @@ use crate::conversation::{
 use crate::inbox_v2::MlsEphemeralPqProvider;
 use crate::{
     ConvoOutcome, DeliveryInfo, DeliveryService, Observation, RegistrationService,
-    conversation::{ChatError, Convo, ConvoBase, Debuggable, GroupConvo, Identified, Typed},
+    conversation::{
+        ChatError, Convo, ConvoBase, Debuggable, GroupConvo, HasStatus, Identified, Typed,
+    },
 };
 
 /// de-mls measures every conversation deadline (freeze windows, consensus timeouts, auto-votes)
@@ -407,6 +409,8 @@ impl Typed for GroupV2Convo {
         Self::TYPE_NAME
     }
 }
+
+impl HasStatus for GroupV2Convo {}
 
 impl Debuggable for GroupV2Convo {
     fn debug_data(&self) -> DebugData {

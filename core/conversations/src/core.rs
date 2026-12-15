@@ -2,8 +2,8 @@ mod conversation_list;
 
 use crate::causal_history::{DeliveryAck, MissingMessage};
 use crate::conversation::{
-    ConversationIdRef, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo, GroupV3Convo,
-    Identified, MessageId, PayloadTag, SyncState,
+    ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
+    GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag,
 };
 use crate::identity::{AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef};
 use crate::kv::KvTransaction;
@@ -460,19 +460,15 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             .collect())
     }
 
-    /// Whether this member's group state still agrees with its peers'. A
-    /// direct conversation is always `Unknown`.
-    pub fn group_sync_state(&self, convo_id: &str) -> Result<SyncState, ChatError> {
+    /// How the conversation is doing, as an app needs to know it.
+    pub fn convo_status(&self, convo_id: &str) -> Result<ConvoStatus, ChatError> {
         let convo = self
             .cached_convos
             .get(convo_id)
             .map(|scoped| &scoped.convo)
             .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
 
-        Ok(match convo {
-            ConvoTypeOwned::Group(group_convo) => group_convo.sync_state(),
-            ConvoTypeOwned::Direct(_) => SyncState::Unknown,
-        })
+        Ok(convo.status())
     }
 
     /// What the conversation reports about itself for debugging, such as a GroupV3 group's epoch.
@@ -658,8 +654,8 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                     observations: vec![
                         Observation::Rejoined,
                         Observation::SignersChanged,
-                        // The rejoined group reports its own state from here.
-                        Observation::SyncChanged(SyncState::Unknown),
+                        // The rejoined group reports its own status from here.
+                        Observation::StatusChanged(ConvoStatus::Healthy),
                     ],
                 }));
             }
@@ -962,6 +958,15 @@ impl<S: ExternalServices> Typed for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.type_name(),
             ConvoTypeOwned::Direct(convo) => convo.type_name(),
+        }
+    }
+}
+
+impl<S: ExternalServices> HasStatus for ConvoTypeOwned<S> {
+    fn status(&self) -> ConvoStatus {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.status(),
+            ConvoTypeOwned::Direct(convo) => convo.status(),
         }
     }
 }
