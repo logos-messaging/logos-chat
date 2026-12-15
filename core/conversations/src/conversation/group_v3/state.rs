@@ -14,8 +14,10 @@
 //! - No state overrides an op yet, so every call behaves as it did before.
 
 mod defaults;
+mod forked;
 mod idle;
 
+use forked::ForkedState;
 use idle::IdleState;
 use tracing::debug;
 
@@ -105,26 +107,31 @@ impl<T> StateUpdate<T> {
 #[derive(PartialEq)]
 pub(super) enum Gv3States {
     Idle(IdleState),
+    // Nothing moves here yet: Idle does not react to a fork.
+    #[allow(dead_code)]
+    Forked(ForkedState),
 }
 
 impl Gv3States {
+    /// The state a conversation starts in.
+    pub(super) fn initial() -> Self {
+        let state = Self::idle();
+        state.meta().on_enter();
+        state
+    }
+
     fn ops<S: ExternalServices>(&self) -> &dyn StateOps<S> {
         match self {
             Gv3States::Idle(s) => s,
+            Gv3States::Forked(s) => s,
         }
     }
 
     fn meta(&self) -> &dyn StateMeta {
         match self {
             Gv3States::Idle(s) => s,
+            Gv3States::Forked(s) => s,
         }
-    }
-
-    /// The state a conversation starts in.
-    pub(super) fn initial() -> Self {
-        let state = Self::Idle(IdleState);
-        state.meta().on_enter();
-        state
     }
 
     fn name(&self) -> &'static str {
@@ -165,5 +172,15 @@ impl Gv3States {
         }
 
         result
+    }
+}
+
+impl Gv3States {
+    pub(super) fn idle() -> Self {
+        Self::Idle(IdleState)
+    }
+
+    pub(super) fn forked() -> Self {
+        Self::Forked(ForkedState)
     }
 }
