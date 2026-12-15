@@ -38,12 +38,13 @@ use openmls::messages::Welcome;
 use openmls::prelude::GroupId;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::storage::StorageProvider as _;
-use prost::Message;
+use prost::Message as _;
 use sds::StartPoint;
 use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
 use crate::AddressedEnvelope;
+use crate::conversation::group_v3::state::Gv3States;
 use crate::conversation::mls_groups::{self, create_group, group_join_config};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
 use crate::conversation::mls_utils::EpochFingerprint;
@@ -97,6 +98,7 @@ fn recovery_convo_id(convo_id: &str) -> String {
 
 pub struct GroupV3Convo {
     data: GroupV3ConvoData,
+    state: Gv3States,
 }
 
 impl GroupV3Convo {
@@ -110,7 +112,10 @@ impl GroupV3Convo {
     ) -> Result<Self, ChatError> {
         let mut data = GroupV3ConvoData::initialize_group(cx, name, desc)?;
         data.add_founding_signers(cx, signers)?;
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            state: Gv3States::initial(),
+        })
     }
 
     /// Joins from a Welcome, starting our SDS channel at `start`, the commit that added us. Also
@@ -163,7 +168,11 @@ impl GroupV3Convo {
             info!(convo = %data.convo_id, "a Welcome replaced a group we held");
         }
         data.enter_epoch(cx);
-        Ok((Self { data }, held.is_some()))
+        let convo = Self {
+            data,
+            state: Gv3States::initial(),
+        };
+        Ok((convo, held.is_some()))
     }
 }
 
@@ -525,10 +534,9 @@ where
         cx: &mut ServiceContext<S>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
-        let Some(invites) = self.data.stage_add(cx, signers)? else {
-            return Ok(());
-        };
-        self.data.defer_pending_commit(cx, invites)
+        self.state.dispatch(&mut self.data, |state, data| {
+            state.add_signer(data, cx, signers)
+        })
     }
 
     /// Removes a list of signers from the group.
@@ -543,25 +551,9 @@ where
         cx: &mut ServiceContext<S>,
         signers: &[crate::SignerRef],
     ) -> Result<(), ChatError> {
-        let leaves: Vec<_> = self
-            .data
-            .mls_group
-            .members()
-            .filter(|m| signers.iter().any(|s| m.signature_key == s.as_bytes()))
-            .map(|m| m.index)
-            .collect();
-        if leaves.is_empty() {
-            return Err(ChatError::NotAGroupMember);
-        }
-
-        let (commit_msg, _welcome, _) = self
-            .data
-            .mls_group
-            .remove_members(&cx.mls_provider, &cx.mls_identity, &leaves)
-            .map_err(ChatError::generic)?;
-
-        self.data.send_pending_commit(cx, commit_msg)?;
-        self.data.defer_pending_commit(cx, vec![])
+        self.state.dispatch(&mut self.data, |state, data| {
+            state.remove_signer(data, cx, signers)
+        })
     }
 
     fn request_readd(
@@ -585,7 +577,7 @@ where
     fn forge_content(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
         let envelope = crate::proto::EnvelopeV1::decode(data).map_err(ChatError::generic)?;
         let message = EncryptedSdsMessage::decode(envelope.payload.as_ref())?;
-        self.channel.forge_content(message)
+        self.data.channel.forge_content(message)
     }
 }
 
@@ -599,8 +591,9 @@ where
         cx: &mut ServiceContext<S>,
         content: &[u8],
     ) -> Result<super::MessageId, ChatError> {
-        let frame = Frame::from_content(content);
-        self.data.send_frame(cx, frame).map_err(Into::into)
+        self.state.dispatch(&mut self.data, |state, data| {
+            state.send_content(data, cx, content)
+        })
     }
 
     /// Unwrap Envelope -> SDS -> MlsDecrypt -> DecodeFrame
@@ -618,7 +611,7 @@ where
             observations,
             ..self.data.default_outcome()
         };
-        self.report_status(&mut outcome);
+        self.data.report_status(&mut outcome);
         Ok(outcome)
     }
 
@@ -651,7 +644,7 @@ where
             observations,
             ..self.data.default_outcome()
         };
-        self.report_status(&mut outcome);
+        self.data.report_status(&mut outcome);
         Ok(outcome)
     }
 
@@ -676,8 +669,8 @@ where
     ) -> Result<ConvoOutcome, ChatError> {
         match tag {
             RECOVERY => {
-                let mut outcome = self.receive_external(cx, payload)?;
-                self.report_status(&mut outcome);
+                let mut outcome = self.data.receive_external(cx, payload)?;
+                self.data.report_status(&mut outcome);
                 Ok(outcome)
             }
             _ => Err(ChatError::generic("unknown payload tag")),
