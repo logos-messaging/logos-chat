@@ -21,6 +21,7 @@ mod sds_channel;
 mod sds_fs;
 mod sealed;
 mod send;
+mod state;
 mod sync_state;
 mod trace;
 
@@ -95,33 +96,7 @@ fn recovery_convo_id(convo_id: &str) -> String {
 }
 
 pub struct GroupV3Convo {
-    convo_id: String,
-    mls_group: MlsGroup,
-    channel: SdsChannel,
-    deferred_commits: HashMap<EpochFingerprint, DeferredCommit>,
-    finality: finality::Timeout,
-    beacons: Beacons,
-    /// Signers re-added in a commit we merged, with the epoch it started. Kept
-    /// by every member, so a later request can't remove the fresh leaf.
-    readds: VecDeque<(Vec<u8>, u64)>,
-    /// Our last re-add request's attempt; it picks the answerer.
-    readd_attempt: u32,
-    sync: SyncTracker,
-    /// The convo status last reported to the app.
-    reported_status: ConvoStatus,
-    epoch_data: EpochData,
-    later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
-    debug_data: DebugState,
-}
-
-// `sds::Channel` implements no `Debug`.
-impl fmt::Debug for GroupV3Convo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GroupV3Convo")
-            .field("convo_id", &self.convo_id)
-            .field("mls_group", &self.mls_group)
-            .finish_non_exhaustive()
-    }
+    data: GroupV3ConvoData,
 }
 
 impl GroupV3Convo {
@@ -133,9 +108,9 @@ impl GroupV3Convo {
         desc: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut convo = Self::initialize_group(cx, name, desc)?;
-        convo.add_founding_signers(cx, signers)?;
-        Ok(convo)
+        let mut data = GroupV3ConvoData::initialize_group(cx, name, desc)?;
+        data.add_founding_signers(cx, signers)?;
+        Ok(Self { data })
     }
 
     /// Joins from a Welcome, starting our SDS channel at `start`, the commit that added us. Also
@@ -174,23 +149,56 @@ impl GroupV3Convo {
         let keys = ReliabilityKeys::for_joiner(&mls_group, &cx.mls_provider, carried)
             .map_err(ChatError::generic)?;
 
-        let mut convo = Self::from_group(cx, mls_group, Some(start), keys)?;
-        Span::current().record("convo", display(ConvoId(&convo.convo_id)));
-        trace::epoch(&convo);
+        let mut data = GroupV3ConvoData::from_group(cx, mls_group, Some(start), keys)?;
+        Span::current().record("convo", display(ConvoId(&data.convo_id)));
+        trace::epoch(&data);
 
         // A replaced group's subscription and tick carry over.
         if held.is_none() {
-            convo.init(cx)?;
+            data.init(cx)?;
         }
         if let Some(held) = &held {
-            forget_held_group(cx, held, &convo.mls_group)?;
-            cx.readd_pending.remove(&convo.convo_id);
-            info!(convo = %convo.convo_id, "a Welcome replaced a group we held");
+            forget_held_group(cx, held, &data.mls_group)?;
+            cx.readd_pending.remove(&data.convo_id);
+            info!(convo = %data.convo_id, "a Welcome replaced a group we held");
         }
-        convo.enter_epoch(cx);
-        Ok((convo, held.is_some()))
+        data.enter_epoch(cx);
+        Ok((Self { data }, held.is_some()))
     }
+}
 
+// `sds::Channel` implements no `Debug`.
+impl fmt::Debug for GroupV3Convo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupV3Convo")
+            .field("convo_id", &self.data.convo_id)
+            .field("mls_group", &self.data.mls_group)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Internal data for the GroupV3Convo type.
+struct GroupV3ConvoData {
+    convo_id: String,
+    mls_group: MlsGroup,
+    channel: SdsChannel,
+    deferred_commits: HashMap<EpochFingerprint, DeferredCommit>,
+    finality: finality::Timeout,
+    beacons: Beacons,
+    /// Signers re-added in a commit we merged, with the epoch it started. Kept
+    /// by every member, so a later request can't remove the fresh leaf.
+    readds: VecDeque<(Vec<u8>, u64)>,
+    /// Our last re-add request's attempt; it picks the answerer.
+    readd_attempt: u32,
+    sync: SyncTracker,
+    /// The status last reported to the app.
+    reported_status: ConvoStatus,
+    epoch_data: EpochData,
+    later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
+    debug_data: DebugState,
+}
+
+impl GroupV3ConvoData {
     fn initialize_group<S: ExternalServices>(
         cx: &mut ServiceContext<S>,
         name: &str,
@@ -243,7 +251,7 @@ impl GroupV3Convo {
         signers: &[SignerKey],
     ) -> Result<Option<Vec<AddressedEnvelope>>, ChatError> {
         // filter for duplicates and existing signers
-        let existing = self.signers()?.into_iter();
+        let existing = mls_groups::signers(&self.mls_group)?.into_iter();
         let signers = unique(member_diff(signers, existing));
 
         let key_packages: Vec<KeyPackage> = fetch_key_packages(cx, signers)?;
@@ -425,7 +433,7 @@ fn forget_held_group<S: ExternalServices>(
         .map_err(ChatError::generic)
 }
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     fn init<S: ExternalServices>(&self, cx: &mut ServiceContext<S>) -> Result<(), ChatError> {
         // Configure the delivery service to listen for the required delivery addresses.
         cx.ds
@@ -452,7 +460,7 @@ impl GroupV3Convo {
     }
 }
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     /// Call after merging any commit, ours or a peer's.
     fn enter_epoch<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         self.channel.advance_keys(cx, &self.mls_group);
@@ -511,16 +519,16 @@ impl<S> GroupConvo<S> for GroupV3Convo
 where
     S: ExternalServices,
 {
-    #[instrument(name = "groupv3.add_member", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
+    #[instrument(name = "groupv3.add_member", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn add_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
-        let Some(invites) = self.stage_add(cx, signers)? else {
+        let Some(invites) = self.data.stage_add(cx, signers)? else {
             return Ok(());
         };
-        self.defer_pending_commit(cx, invites)
+        self.data.defer_pending_commit(cx, invites)
     }
 
     /// Removes a list of signers from the group.
@@ -529,13 +537,14 @@ where
     ///   - a signer cannot remove themselves from the conversation.
     ///     Attempting to do so results in the entire call failing,
     ///     and no state being changed.
-    #[instrument(name = "groupv3.remove_member", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
+    #[instrument(name = "groupv3.remove_member", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn remove_signer(
         &mut self,
         cx: &mut ServiceContext<S>,
         signers: &[crate::SignerRef],
     ) -> Result<(), ChatError> {
         let leaves: Vec<_> = self
+            .data
             .mls_group
             .members()
             .filter(|m| signers.iter().any(|s| m.signature_key == s.as_bytes()))
@@ -546,12 +555,13 @@ where
         }
 
         let (commit_msg, _welcome, _) = self
+            .data
             .mls_group
             .remove_members(&cx.mls_provider, &cx.mls_identity, &leaves)
             .map_err(ChatError::generic)?;
 
-        self.send_pending_commit(cx, commit_msg)?;
-        self.defer_pending_commit(cx, vec![])
+        self.data.send_pending_commit(cx, commit_msg)?;
+        self.data.defer_pending_commit(cx, vec![])
     }
 
     fn request_readd(
@@ -559,7 +569,7 @@ where
         cx: &mut ServiceContext<S>,
         next_answerer: bool,
     ) -> Result<usize, ChatError> {
-        GroupV3Convo::request_readd(self, cx, next_answerer)
+        self.data.request_readd(cx, next_answerer)
     }
 
     #[cfg(feature = "test-support")]
@@ -568,7 +578,7 @@ where
         cx: &mut ServiceContext<S>,
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
-        GroupV3Convo::force_readd(self, cx, signer)
+        self.data.force_readd(cx, signer)
     }
 
     #[cfg(feature = "test-support")]
@@ -583,18 +593,18 @@ impl<S> Convo<S> for GroupV3Convo
 where
     S: ExternalServices,
 {
-    #[instrument(name = "groupv3.send_content", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
+    #[instrument(name = "groupv3.send_content", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn send_content(
         &mut self,
         cx: &mut ServiceContext<S>,
         content: &[u8],
     ) -> Result<super::MessageId, ChatError> {
         let frame = Frame::from_content(content);
-        self.send_frame(cx, frame).map_err(Into::into)
+        self.data.send_frame(cx, frame).map_err(Into::into)
     }
 
     /// Unwrap Envelope -> SDS -> MlsDecrypt -> DecodeFrame
-    #[instrument(name = "groupv3.handle_frame", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
+    #[instrument(name = "groupv3.handle_frame", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn handle_payload(
         &mut self,
         cx: &mut ServiceContext<S>,
@@ -602,43 +612,44 @@ where
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
         let message = EncryptedSdsMessage::decode(payload)?;
-        let output = self.channel.receive(cx, message, delivery_info)?;
-        let observations = self.handle_sds_output(cx, output);
+        let output = self.data.channel.receive(cx, message, delivery_info)?;
+        let observations = self.data.handle_sds_output(cx, output);
         let mut outcome = ConvoOutcome {
             observations,
-            ..self.default_outcome()
+            ..self.data.default_outcome()
         };
         self.report_status(&mut outcome);
         Ok(outcome)
     }
 
-    #[instrument(name = "groupv3.wakeup", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
+    #[instrument(name = "groupv3.wakeup", skip_all, fields(user_id = %cx.mls_identity.display_name(), signer = %Short(cx.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn wakeup(&mut self, cx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError> {
         cx.wakeup_service
-            .wakeup_in(SDS_TICK_INTERVAL, self.convo_id.clone());
-        let output = self.channel.tick(cx);
-        let mut observations = self.handle_sds_output(cx, output);
+            .wakeup_in(SDS_TICK_INTERVAL, self.data.convo_id.clone());
+        let output = self.data.channel.tick(cx);
+        let mut observations = self.data.handle_sds_output(cx, output);
 
-        let epoch = self.mls_group.epoch().as_u64();
-        if let Some(fingerprint) = self
-            .finality
-            .finalized(cx.clock.now(), epoch, &self.debug_data)
+        let epoch = self.data.mls_group.epoch().as_u64();
+        if let Some(fingerprint) =
+            self.data
+                .finality
+                .finalized(cx.clock.now(), epoch, &self.data.debug_data)
         {
-            match self.finalize_deferred_commit(cx, &fingerprint) {
+            match self.data.finalize_deferred_commit(cx, &fingerprint) {
                 Ok(outcome) => {
                     observations.extend(outcome.observations);
-                    observations.extend(self.handle_later_epoch_msgs(cx));
+                    observations.extend(self.data.handle_later_epoch_msgs(cx));
                 }
                 Err(e) => {
-                    warn!(convo = %self.convo_id, error = %e, "failed to finalize deferred commit")
+                    warn!(convo = %self.data.convo_id, error = %e, "failed to finalize deferred commit")
                 }
             }
         }
 
-        self.send_beacon(cx);
+        self.data.send_beacon(cx);
         let mut outcome = ConvoOutcome {
             observations,
-            ..self.default_outcome()
+            ..self.data.default_outcome()
         };
         self.report_status(&mut outcome);
         Ok(outcome)
@@ -649,11 +660,11 @@ where
         message_id: &str,
         info: &DeliveryInfo,
     ) -> Result<(), ChatError> {
-        self.channel.handle_delivery_report(message_id, info)
+        self.data.channel.handle_delivery_report(message_id, info)
     }
 
     fn additional_convo_ids(&self) -> Vec<(ConversationId, PayloadTag)> {
-        vec![(recovery_convo_id(&self.convo_id), RECOVERY)]
+        vec![(recovery_convo_id(&self.data.convo_id), RECOVERY)]
     }
 
     /// Unwrap Envelope -> GroupV3External
@@ -676,7 +687,7 @@ where
 
 impl Identified for GroupV3Convo {
     fn id(&self) -> ConversationIdRef<'_> {
-        &self.convo_id
+        &self.data.convo_id
     }
 }
 
@@ -692,13 +703,13 @@ impl Typed for GroupV3Convo {
 
 impl HasStatus for GroupV3Convo {
     fn status(&self) -> ConvoStatus {
-        self.sync.state().status()
+        self.data.sync.state().status()
     }
 }
 
 impl Debuggable for GroupV3Convo {
     fn debug_data(&self) -> DebugData {
-        let group = &self.mls_group;
+        let group = &self.data.mls_group;
         DebugData::from_iter([
             ("epoch".to_owned(), group.epoch().as_u64().into()),
             (
@@ -707,7 +718,10 @@ impl Debuggable for GroupV3Convo {
             ),
             (
                 "members".to_owned(),
-                self.debug_data.members(group, &self.beacons).into(),
+                self.data
+                    .debug_data
+                    .members(group, &self.data.beacons)
+                    .into(),
             ),
         ])
     }
@@ -715,18 +729,18 @@ impl Debuggable for GroupV3Convo {
 
 impl ConvoBase for GroupV3Convo {
     fn signers(&self) -> Result<Vec<Signer>, ChatError> {
-        mls_groups::signers(&self.mls_group)
+        mls_groups::signers(&self.data.mls_group)
     }
 
     fn pending_signers(&self) -> Result<Vec<Signer>, ChatError> {
-        mls_groups::pending_signers(&self.mls_group)
+        mls_groups::pending_signers(&self.data.mls_group)
     }
 
     fn can_send(&self) -> bool {
-        mls_groups::can_send(&self.mls_group)
+        mls_groups::can_send(&self.data.mls_group)
     }
 
     fn metadata(&self) -> Option<ConvoMetadata> {
-        mls_groups::metadata(&self.mls_group)
+        mls_groups::metadata(&self.data.mls_group)
     }
 }

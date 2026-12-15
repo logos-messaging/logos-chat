@@ -16,7 +16,7 @@ use super::beacons::Beacons;
 use super::external::Branch;
 use super::payloads::GroupV3External;
 use super::sealed::{self, ReAddRequest, SealedKind, SealedMessage, SealedPayload};
-use super::{GroupV3Convo, READD_WELCOME_WAIT};
+use super::{GroupV3ConvoData, READD_WELCOME_WAIT};
 use crate::conversation::mls_utils::{EpochFingerprint, fetch_key_packages};
 use crate::service_context::{ReAddTarget, ServiceContext};
 use crate::{ChatError, ConvoOutcome, ExternalServices, SignerKey};
@@ -143,7 +143,7 @@ fn next_attempt(last: u32, next_answerer: bool) -> u32 {
     last.wrapping_add(u32::from(next_answerer))
 }
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     /// Seal a re-add request, with the signed beacons we hold at the epoch it
     /// names, to the one branch our ranking picks, naming one of its vouchers
     /// to answer. Returns how many went out, at most one. Asking again names

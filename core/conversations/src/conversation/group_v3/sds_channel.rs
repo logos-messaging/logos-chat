@@ -15,7 +15,7 @@ use crate::{
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
 use super::sds_fs::ReliabilityKeys;
-use super::{GroupV3Convo, debug_events, delivery_address_from_id};
+use super::{GroupV3ConvoData, debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -307,7 +307,7 @@ impl SdsChannel {
         let env = EncryptedSdsMessage::encrypt(record, &self.keys)
             .map_err(|e| SendError::EncryptHeader(e.to_string()))?
             .into_envelope(self.convo_id.clone());
-        GroupV3Convo::publish_envelope(cx, env)
+        GroupV3ConvoData::publish_envelope(cx, env)
     }
 
     /// `message` with junk for content, its header decrypted and re-encrypted under our key.
