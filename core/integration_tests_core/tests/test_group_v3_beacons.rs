@@ -52,6 +52,8 @@ fn a_member_publishes_a_beacon_after_a_peers_commit() {
     let raya = [h.raya().account()];
     let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
     h.process_until(|h| h.raya().convo_count() == 1);
+    // Raya's beacon for the epoch she joined goes out on her first tick.
+    h.process(Duration::from_secs(1));
 
     let mut wire = watch(&mut h, &convo);
     let pax = [h.pax().account()];

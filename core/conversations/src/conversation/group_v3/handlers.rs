@@ -15,13 +15,14 @@ use super::sds_channel::SdsOutput;
 use super::{DeferredCommit, Frame, GroupV3Convo, MAX_LATER_EPOCH_MSGS, debug_events, trace};
 
 impl GroupV3Convo {
-    /// Reads each new message's epoch data, then puts each released message through MLS, in
-    /// order. A failure warns and moves on to the next message.
+    /// Queues the records SDS sends, reads each new message's epoch data, then puts each released
+    /// message through MLS, in order. A failure warns and moves on to the next message.
     pub(super) fn handle_sds_output<S: ExternalServices>(
         &mut self,
         cx: &mut ConvoTx<'_, S>,
         output: SdsOutput,
     ) -> Vec<Observation> {
+        self.outbox.extend(output.outgoing);
         for received in &output.buffered {
             self.debug_data
                 .record_epoch_data(received.packet(), &self.mls_group);
