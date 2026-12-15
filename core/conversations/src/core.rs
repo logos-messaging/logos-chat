@@ -1,4 +1,5 @@
 use crate::causal_history::{DeliveryAck, MissingMessage};
+use crate::conversation::mls_groups::mint_convo_id;
 use crate::conversation::{
     ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
     GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag,
@@ -173,13 +174,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
         let signers = self.get_signers_for_participants(&[participant])?;
 
-        let convo_id = GroupV3Convo::mint_id(&self.services.crypto);
+        let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(DirectV2Convo::TYPE_NAME);
         let mut cx = self
             .services
             .for_convo(&mut self.store, namespace, &convo_id);
-        let convo = DirectV2Convo::create(&mut cx, &convo_id, &signers)?;
+        let convo = DirectV2Convo::create(&mut cx, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Direct(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -194,13 +195,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
         let signers = self.get_signers_for_participants(&[participant])?;
 
-        let convo_id = GroupV1Convo::mint_id(&self.services.crypto);
+        let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(DirectV1Convo::TYPE_NAME);
         let mut cx = self
             .services
             .for_convo(&mut self.store, namespace, &convo_id);
-        let convo = DirectV1Convo::new(&mut cx, convo_id.clone(), &signers)?;
+        let convo = DirectV1Convo::new(&mut cx, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Direct(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -218,14 +219,14 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         participants: &[ParticipantId],
     ) -> Result<ConversationId, ChatError> {
         let signers = self.get_signers_for_participants(participants)?;
-        let convo_id = GroupV1Convo::mint_id(&self.services.crypto);
+        let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
         let mut cx = self
             .services
             .for_convo(&mut self.store, namespace, &convo_id)
             .recording(GroupV1Convo::TYPE_NAME);
-        let convo = GroupV1Convo::create(&mut cx, convo_id.clone(), &signers)?;
+        let convo = GroupV1Convo::create(&mut cx, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Group(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -260,13 +261,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         desc: &str,
     ) -> Result<ConversationId, ChatError> {
         let signers = self.get_signers_for_participants(participants)?;
-        let convo_id = GroupV3Convo::mint_id(&self.services.crypto);
+        let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(GroupV3Convo::TYPE_NAME);
         let mut cx = self
             .services
             .for_convo(&mut self.store, namespace, &convo_id);
-        let convo = GroupV3Convo::new(&mut cx, &convo_id, name, desc, &signers)?;
+        let convo = GroupV3Convo::new(&mut cx, name, desc, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Group(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -792,7 +793,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 // Only reads, so the transaction is dropped.
                 let tx = KvTransaction::begin(store)?;
                 let kv = tx.scope(namespace, convo_id);
-                let convo = GroupV1Convo::load(&mut cx.in_transaction(kv), convo_id.into())?;
+                let convo = GroupV1Convo::load(&mut cx.in_transaction(kv))?;
                 Ok(ScopedConvo {
                     namespace,
                     convo: ConvoTypeOwned::Group(Box::new(convo)),

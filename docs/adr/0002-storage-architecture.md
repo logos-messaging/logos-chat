@@ -93,11 +93,11 @@ flowchart TB
     let convo = match record.convo_type.as_str() {
         GroupV1Convo::TYPE_NAME => {
             let kv = tx.scope(Namespace::new(GroupV1Convo::TYPE_NAME), convo_id);
-            ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(&mut cx.in_transaction(kv), convo_id.to_string())?))
+            ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(&mut cx.in_transaction(kv))?))
         }
         DirectV1Convo::TYPE_NAME => {
             let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), convo_id);
-            ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(&mut cx.in_transaction(kv), convo_id.to_string())?))
+            ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(&mut cx.in_transaction(kv))?))
         }
         // GroupV2, whose MLS state stays in memory, and unknown types.
         other => return Err(ChatError::UnsupportedConvoType(other.into())),

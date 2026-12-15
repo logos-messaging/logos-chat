@@ -23,6 +23,7 @@ use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
+use crate::conversation::mls_groups::convo_id_for;
 use crate::conversation::{GroupConvo, GroupV3Convo, Identified as _};
 use crate::outcomes::ConversationClass;
 use crate::service_context::{ExternalServices, ServiceContext};
@@ -262,8 +263,7 @@ impl InboxV2 {
                 };
                 let processed =
                     GroupV3Convo::process_welcome(service_ctx, self.key_packages(&tx), welcome)?;
-                let convo_id =
-                    GroupV3Convo::convo_id_for(processed.unverified_group_info().group_id());
+                let convo_id = convo_id_for(processed.unverified_group_info().group_id());
                 let (namespace, kv) = join_scope(
                     &tx,
                     held,
@@ -311,7 +311,7 @@ impl InboxV2 {
         };
 
         let processed = GroupV1Convo::process_welcome(cx, self.key_packages(tx), welcome)?;
-        let convo_id = GroupV1Convo::convo_id_for(processed.unverified_group_info().group_id());
+        let convo_id = convo_id_for(processed.unverified_group_info().group_id());
         let (namespace, kv) =
             join_scope(tx, held, Namespace::new(GroupV1Convo::TYPE_NAME), &convo_id)?;
         Ok((

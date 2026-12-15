@@ -11,14 +11,14 @@ use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
 use tracing::{debug, warn};
 
+use crate::conversation::mls_groups::group_id_for;
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
-use crate::conversation::{ConversationId, ConversationIdRef, MessageId};
+use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::inbox_v2::create_invite;
 use crate::service_context::{ConvoContext, ConvoTx, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::random::OpenMlsRand;
 
 use crate::types::{ConvoMetadata, DebugData};
 use crate::utils::{blake2b_hex, hash_size};
@@ -55,32 +55,14 @@ impl std::fmt::Debug for GroupV1Convo {
 }
 
 impl GroupV1Convo {
-    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
-    /// scope holding it can be bound first.
-    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
-        Self::convo_id_for(&GroupId::random(rand))
-    }
-
-    /// The conversation id an MLS group id spells.
-    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
-        hex::encode(group_id.as_slice())
-    }
-
-    /// The MLS group id a conversation id carries.
-    fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
-        let bytes = hex::decode(convo_id).map_err(ChatError::generic)?;
-        Ok(GroupId::from_slice(&bytes))
-    }
-
     /// Creates the group with `members` added, and sends their welcomes and the commit once the
     /// group has landed.
     pub fn create<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        convo_id: ConversationId,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
         let (convo, frames) = cx.transaction(|cx| {
-            let mut convo = Self::new(cx, convo_id)?;
+            let mut convo = Self::new(cx)?;
             let frames = convo.add(cx, members)?;
             Ok((convo, frames))
         })?;
@@ -89,19 +71,17 @@ impl GroupV1Convo {
     }
 
     // Create a new conversation with the creator as the only participant.
-    fn new<S: ExternalServices>(
-        cx: &mut ConvoTx<'_, S>,
-        convo_id: ConversationId,
-    ) -> Result<Self, ChatError> {
+    fn new<S: ExternalServices>(cx: &mut ConvoTx<'_, S>) -> Result<Self, ChatError> {
         let config = Self::mls_create_config();
         let mls_group = MlsGroup::new_with_group_id(
             &cx.mls(),
             &cx.services.mls_identity,
             &config,
-            Self::group_id_for(&convo_id)?,
+            group_id_for(cx.convo_id())?,
             cx.services.mls_identity.get_credential(),
         )
         .map_err(ChatError::generic)?;
+        let convo_id = hex::encode(mls_group.group_id().as_slice());
         Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
         Ok(Self {
@@ -138,7 +118,7 @@ impl GroupV1Convo {
             .into_group(&provider)
             .map_err(ChatError::generic)?;
 
-        let convo_id = Self::convo_id_for(mls_group.group_id());
+        let convo_id = hex::encode(mls_group.group_id().as_slice());
         Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
         Ok(Self {
@@ -148,11 +128,9 @@ impl GroupV1Convo {
         })
     }
 
-    pub fn load<S: ExternalServices>(
-        cx: &mut ConvoTx<'_, S>,
-        convo_id: ConversationId,
-    ) -> Result<Self, ChatError> {
-        let group_id = Self::group_id_for(&convo_id)?;
+    pub fn load<S: ExternalServices>(cx: &mut ConvoTx<'_, S>) -> Result<Self, ChatError> {
+        let convo_id = cx.convo_id().to_string();
+        let group_id = group_id_for(&convo_id)?;
         let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
             .map_err(ChatError::generic)?
             .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;

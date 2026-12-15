@@ -165,7 +165,12 @@ pub(crate) struct ConvoTx<'a, S: ExternalServices> {
     pub(crate) kv: ScopedKvStore<'a>,
 }
 
-impl<S: ExternalServices> ConvoTx<'_, S> {
+impl<'a, S: ExternalServices> ConvoTx<'a, S> {
+    /// The conversation's id, the instance its scope is bound to.
+    pub(crate) fn convo_id(&self) -> &'a str {
+        self.kv.instance()
+    }
+
     /// The OpenMLS provider for one call, over this conversation's MLS state.
     pub(crate) fn mls(&self) -> MlsPersistentPqProvider<'_> {
         self.services.mls(MlsAdapter::Convo(self.kv))

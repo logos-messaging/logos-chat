@@ -34,7 +34,6 @@ use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, StagedWelcome};
 use openmls::key_packages::KeyPackage;
 use openmls::messages::Welcome;
 use openmls::prelude::GroupId;
-use openmls_traits::random::OpenMlsRand;
 use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use sds::StartPoint;
@@ -132,29 +131,17 @@ impl GroupV3Convo {
     #[instrument(name = "groupv3.new", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        convo_id: &str,
         name: &str,
         desc: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
         let mut convo = cx.transaction(|cx| {
-            let mut convo = Self::initialize_group(cx, convo_id, name, desc)?;
+            let mut convo = Self::initialize_group(cx, name, desc)?;
             convo.add_founding_signers(cx, signers)?;
             Ok(convo)
         })?;
         convo.publish_queued(cx.services);
         Ok(convo)
-    }
-
-    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
-    /// scope holding it can be bound first.
-    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
-        Self::convo_id_for(&GroupId::random(rand))
-    }
-
-    /// The conversation id an MLS group id spells.
-    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
-        hex::encode(group_id.as_slice())
     }
 
     /// Decrypts a Welcome far enough to name the group it admits us to. Only key packages are
@@ -208,12 +195,11 @@ impl GroupV3Convo {
 
     fn initialize_group<S: ExternalServices>(
         cx: &mut ConvoTx<'_, S>,
-        convo_id: &str,
         name: &str,
         desc: &str,
     ) -> Result<Self, ChatError> {
-        let group_id = GroupId::from_slice(&hex::decode(convo_id).map_err(ChatError::generic)?);
-        let mls_group = create_group(cx, group_id, name, desc)?;
+        // Create MlsGroup
+        let mls_group = create_group(cx, name, desc)?;
         let convo = Self::from_group(cx.services, mls_group, None)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);

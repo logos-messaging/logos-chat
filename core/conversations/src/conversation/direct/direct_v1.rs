@@ -22,10 +22,9 @@ impl DirectV1Convo {
     // have multiple Installations.
     pub fn new<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        convo_id: String,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let inner_group = DelegateGroup::create(cx, convo_id, members)?;
+        let inner_group = DelegateGroup::create(cx, members)?;
         Ok(Self { inner_group })
     }
 }
