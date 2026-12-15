@@ -284,6 +284,10 @@ impl GroupV1Convo {
             )?);
         }
 
+        // add_members returns:
+        //   commit      — the Commit message Alice broadcasts to all members
+        //   welcome     — the Welcome message sent privately to each new joiner
+        //   _group_info — used for external joins; ignore for now
         let (commit, welcome, _group_info) = self
             .mls_group
             .add_members(
@@ -405,42 +409,42 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         payload: &[u8],
         _delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
+        let encrypted_payload = EncryptedPayload::decode(payload)?;
+
+        let bytes = match encrypted_payload.encryption {
+            Some(encrypted_payload::Encryption::Plaintext(pt)) => pt.payload,
+            _ => {
+                return Err(ChatError::ProtocolExpectation(
+                    "None",
+                    "Some(Encryption::Plaintext)".into(),
+                ));
+            }
+        };
+
+        if !self.mls_group.is_active() {
+            return Ok(ConvoOutcome::empty(self.id().to_string()));
+        }
+
+        // Bail early if we sent this message
+        let msg_hash = blake2b_hex::<hash_size::MessageId>(&[bytes.as_ref()]);
+        if self.outbound_msgs.contains(&msg_hash) {
+            debug!("Dropping message, sent from self");
+            return Ok(ConvoOutcome::empty(self.convo_id.to_string()));
+        }
+
+        let mls_message: MlsMessageIn =
+            MlsMessageIn::tls_deserialize_exact_bytes(&bytes).map_err(ChatError::generic)?;
+
+        let protocol_message: ProtocolMessage = mls_message
+            .try_into_protocol_message()
+            .map_err(ChatError::generic)?;
+
+        if protocol_message.epoch() < self.mls_group.epoch() {
+            // TODO: (P1) Add logging for messages arriving from past epoch.
+            return Ok(ConvoOutcome::empty(self.id().to_string()));
+        }
+
         cx.transaction(|cx| {
-            let encrypted_payload = EncryptedPayload::decode(payload)?;
-
-            let bytes = match encrypted_payload.encryption {
-                Some(encrypted_payload::Encryption::Plaintext(pt)) => pt.payload,
-                _ => {
-                    return Err(ChatError::ProtocolExpectation(
-                        "None",
-                        "Some(Encryption::Plaintext)".into(),
-                    ));
-                }
-            };
-
-            if !self.mls_group.is_active() {
-                return Ok(ConvoOutcome::empty(self.id().to_string()));
-            }
-
-            // Bail early if we sent this message
-            let msg_hash = blake2b_hex::<hash_size::MessageId>(&[bytes.as_ref()]);
-            if self.outbound_msgs.contains(&msg_hash) {
-                debug!("Dropping message, sent from self");
-                return Ok(ConvoOutcome::empty(self.convo_id.to_string()));
-            }
-
-            let mls_message: MlsMessageIn =
-                MlsMessageIn::tls_deserialize_exact_bytes(&bytes).map_err(ChatError::generic)?;
-
-            let protocol_message: ProtocolMessage = mls_message
-                .try_into_protocol_message()
-                .map_err(ChatError::generic)?;
-
-            if protocol_message.epoch() < self.mls_group.epoch() {
-                // TODO: (P1) Add logging for messages arriving from past epoch.
-                return Ok(ConvoOutcome::empty(self.id().to_string()));
-            }
-
             // OpenMLS stores the advanced message secrets before it validates a message, so a message
             // it refuses is dropped with Ok and the transaction keeps them.
             let processed = match self.mls_group.process_message(&cx.mls(), protocol_message) {
@@ -519,10 +523,6 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
 }
 
 impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
-    // add_members returns:
-    //   commit      — the Commit message Alice broadcasts to all members
-    //   welcome     — the Welcome message sent privately to each new joiner
-    //   _group_info — used for external joins; ignore for now
     fn add_signer(
         &mut self,
         cx: &mut ConvoContext<'_, S>,
@@ -539,27 +539,27 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
         cx: &mut ConvoContext<'_, S>,
         members: &[SignerRef],
     ) -> Result<(), ChatError> {
+        // A signer id is the hex of the member's MLS signature key; MLS names a
+        // member to remove by the leaf it occupies.
+        // let wanted: HashSet<SignerKey> =
+        let wanted: HashSet<SignerKey> = members.iter().map(|&m| m.clone()).collect();
+        let leaves: Vec<LeafNodeIndex> = self
+            .mls_group
+            .members()
+            .filter(|m| wanted.contains(&SignerKey::from(m.signature_key.as_slice())))
+            .map(|m| m.index)
+            .collect();
+
+        // MLS does not let a member commit its own removal. Checked before the
+        // empty case so naming yourself is reported as such either way.
+        if leaves.contains(&self.mls_group.own_leaf_index()) {
+            return Err(ChatError::CannotRemoveSelf);
+        }
+        if leaves.is_empty() {
+            return Err(ChatError::NotAGroupMember);
+        }
+
         let frame = cx.transaction(|cx| {
-            // A signer id is the hex of the member's MLS signature key; MLS names a
-            // member to remove by the leaf it occupies.
-            // let wanted: HashSet<SignerKey> =
-            let wanted: HashSet<SignerKey> = members.iter().map(|&m| m.clone()).collect();
-            let leaves: Vec<LeafNodeIndex> = self
-                .mls_group
-                .members()
-                .filter(|m| wanted.contains(&SignerKey::from(m.signature_key.as_slice())))
-                .map(|m| m.index)
-                .collect();
-
-            // MLS does not let a member commit its own removal. Checked before the
-            // empty case so naming yourself is reported as such either way.
-            if leaves.contains(&self.mls_group.own_leaf_index()) {
-                return Err(ChatError::CannotRemoveSelf);
-            }
-            if leaves.is_empty() {
-                return Err(ChatError::NotAGroupMember);
-            }
-
             let (commit, _welcome, _group_info) = self
                 .mls_group
                 .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)

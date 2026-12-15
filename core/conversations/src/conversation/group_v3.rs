@@ -513,17 +513,17 @@ where
         cx: &mut ConvoContext<'_, S>,
         signers: &[crate::SignerRef],
     ) -> Result<(), ChatError> {
-        let removed = cx.transaction(|cx| {
-            let leaves: Vec<_> = self
-                .mls_group
-                .members()
-                .filter(|m| signers.iter().any(|s| m.signature_key == s.as_bytes()))
-                .map(|m| m.index)
-                .collect();
-            if leaves.is_empty() {
-                return Err(ChatError::NotAGroupMember);
-            }
+        let leaves: Vec<_> = self
+            .mls_group
+            .members()
+            .filter(|m| signers.iter().any(|s| m.signature_key == s.as_bytes()))
+            .map(|m| m.index)
+            .collect();
+        if leaves.is_empty() {
+            return Err(ChatError::NotAGroupMember);
+        }
 
+        let removed = cx.transaction(|cx| {
             let (commit_msg, _welcome, _) = self
                 .mls_group
                 .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)

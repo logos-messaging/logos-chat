@@ -17,7 +17,7 @@ use super::{debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// GroupV3's packets over SDS: orders, resends and fetches them, and publishes what SDS sends.
+/// GroupV3's packets over SDS: orders, resends and fetches them, and hands back what SDS sends.
 pub(super) struct SdsChannel {
     channel: Channel,
     convo_id: ConversationId,
