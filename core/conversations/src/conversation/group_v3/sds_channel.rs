@@ -205,7 +205,6 @@ impl SdsChannel {
                 // TODO: this works only if a peer syncs before the finalize timer fires, and a
                 // small group doesn't guarantee that. Sending a sync soon after a commit arrives
                 // would close the gap.
-
                 Event::SyncNamesMissing {
                     missing_dependencies,
                     ..
