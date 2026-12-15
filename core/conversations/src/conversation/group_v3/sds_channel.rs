@@ -196,13 +196,20 @@ impl SdsChannel {
                         &missing_dependencies,
                         &buffered_dependencies,
                     ));
-                    to_fetch.extend(
-                        missing_dependencies
-                            .into_iter()
-                            .filter_map(|entry| entry.retrieval_hint)
-                            .map(DeliveryMsgId::from),
-                    );
+                    to_fetch.extend(fetchable(missing_dependencies));
                 }
+                // Another member's sync names messages this member lacks. Without fetching them
+                // here, a commit lost here is noticed only when a content message names it. With
+                // concurrent commits none does, so the finalize timer fires first and this member
+                // finalizes another commit: a fork.
+                // TODO: this relies on another member syncing before the finalize timer fires. The
+                // member that lacks a commit tends to sync first, and each sync restarts the
+                // others' quiet timers, so in a small group none may sync in time. A sync soon
+                // after receiving a commit, sent by about k of N members, would bound that.
+                Event::SyncNamesMissing {
+                    missing_dependencies,
+                    ..
+                } => to_fetch.extend(fetchable(missing_dependencies)),
                 Event::MessageIgnored { message_id, reason } => {
                     observations.push(debug_events::sds_ignored(message_id, reason))
                 }
@@ -266,4 +273,11 @@ impl SdsChannel {
 
 fn now_ms<S: ExternalServices>(cx: &ServiceContext<S>) -> u64 {
     cx.clock.now().as_millis() as u64
+}
+
+fn fetchable(missing: Vec<sds::HistoryEntry>) -> impl Iterator<Item = DeliveryMsgId> {
+    missing
+        .into_iter()
+        .filter_map(|entry| entry.retrieval_hint)
+        .map(DeliveryMsgId::from)
 }

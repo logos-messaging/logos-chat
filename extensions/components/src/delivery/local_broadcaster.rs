@@ -29,6 +29,8 @@ impl<T> BroadcasterShared<T> {
 
 /// Decides which publishes a test wants to fail.
 type RejectRule = Rc<dyn Fn(&AddressedEnvelope) -> bool>;
+/// Decides which inbound frames a test wants this consumer to miss.
+type DropRule = Rc<dyn Fn(&[u8]) -> bool>;
 
 #[derive(Clone)]
 pub struct LocalBroadcaster {
@@ -40,6 +42,7 @@ pub struct LocalBroadcaster {
     /// Set by [`Self::report_ids_late`]: the ids `publish` no longer returns.
     reports: Option<VecDeque<(PublishReceipt, DeliveryInfo)>>,
     reject: Option<RejectRule>,
+    drop_inbound: Option<DropRule>,
 }
 
 impl std::fmt::Debug for LocalBroadcaster {
@@ -71,6 +74,7 @@ impl LocalBroadcaster {
             fetched: VecDeque::new(),
             reports: None,
             reject: None,
+            drop_inbound: None,
         }
     }
 
@@ -88,6 +92,7 @@ impl LocalBroadcaster {
             fetched: VecDeque::new(),
             reports: None,
             reject: None,
+            drop_inbound: None,
         }
     }
 
@@ -111,6 +116,10 @@ impl LocalBroadcaster {
                     self.cursor = next + 1;
                     if self.subscriptions.contains(ae.delivery_address.as_str())
                         && self.is_inbound(ae)
+                        && !self
+                            .drop_inbound
+                            .as_ref()
+                            .is_some_and(|rule| rule(&ae.data))
                     {
                         return Some((ae.data.clone(), Self::info_for(next)));
                     }
@@ -134,6 +143,13 @@ impl LocalBroadcaster {
     /// some frames. Applies to this consumer only.
     pub fn reject_publishes(&mut self, rule: impl Fn(&AddressedEnvelope) -> bool + 'static) {
         self.reject = Some(Rc::new(rule));
+    }
+
+    /// Miss every inbound frame `rule` matches, as a lossy link would, each time it is
+    /// published. A fetch still returns it, as a store that kept it would. Applies to this
+    /// consumer only.
+    pub fn drop_inbound(&mut self, rule: impl Fn(&[u8]) -> bool + 'static) {
+        self.drop_inbound = Some(Rc::new(rule));
     }
 
     pub fn accept_all_publishes(&mut self) {
