@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
-use super::{GroupV3Convo, debug_events, delivery_address_from_id};
+use super::{GroupV3ConvoData, debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -175,7 +175,7 @@ impl SdsChannel {
                     let msg = EncryptedSdsMessage::from_record(record);
                     let env = msg.into_envelope(self.convo_id.clone());
 
-                    if let Err(e) = GroupV3Convo::publish_envelope(cx, env) {
+                    if let Err(e) = GroupV3ConvoData::publish_envelope(cx, env) {
                         warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
                     }
                 }

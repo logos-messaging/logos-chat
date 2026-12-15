@@ -12,9 +12,9 @@ use crate::{ChatError, Content, ConvoOutcome, ExternalServices, MessageId, Obser
 
 use super::payloads::GroupV3FrameType;
 use super::sds_channel::SdsOutput;
-use super::{DeferredCommit, Frame, GroupV3Convo, MAX_LATER_EPOCH_MSGS, debug_events, trace};
+use super::{DeferredCommit, Frame, GroupV3ConvoData, MAX_LATER_EPOCH_MSGS, debug_events, trace};
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     /// Reads each new message's epoch data, then puts each released message through MLS, in
     /// order. A failure warns and moves on to the next message.
     pub(super) fn handle_sds_output<S: ExternalServices>(

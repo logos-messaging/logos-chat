@@ -7,7 +7,7 @@ use crate::conversation::mls_utils::EpochFingerprint;
 use crate::service_context::ServiceContext;
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
-use super::{GroupV3Convo, readd, trace};
+use super::{GroupV3ConvoData, readd, trace};
 
 /// A commit that has been generated, but not applied. Commits are either `Pending` created by this member, or `Staged`.
 /// PendingCommits are grouped with the outbound payloads, so that welcomes are not sent until the commit is finalized.
@@ -17,7 +17,7 @@ pub(super) enum DeferredCommit {
     Staged(StagedCommit),
 }
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     /// Holds the pending commit, and `dependent_msgs` with it, until the commit is finalized.
     pub(super) fn defer_pending_commit<S: ExternalServices>(
         &mut self,
