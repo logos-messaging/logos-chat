@@ -22,8 +22,11 @@ impl StateMeta for IdleState {
         info!(state = self.name(), "Exit State")
     }
 
-    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, _now: &SyncState) -> Option<Gv3States> {
-        None
+    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, now: &SyncState) -> Option<Gv3States> {
+        match now {
+            SyncState::Forked { .. } => Some(Gv3States::forked()),
+            _ => None,
+        }
     }
 }
 
