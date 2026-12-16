@@ -12,11 +12,12 @@ use crate::{
 };
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
-use super::{GroupV3Convo, debug_events, delivery_address_from_id};
+use super::send::Outgoing;
+use super::{debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// GroupV3's packets over SDS: orders, resends and fetches them, and publishes what SDS sends.
+/// GroupV3's packets over SDS: orders, resends and fetches them, and hands back what SDS sends.
 pub(super) struct SdsChannel {
     channel: Channel,
     convo_id: ConversationId,
@@ -29,6 +30,8 @@ pub(super) struct SdsOutput {
     pub(super) buffered: Vec<ReceivedGroupV3Packet>,
     /// Messages SDS released, in order.
     pub(super) released: Vec<ReceivedGroupV3Packet>,
+    /// Records SDS sends: resends, repairs and syncs.
+    pub(super) outgoing: Vec<Outgoing>,
     pub(super) observations: Vec<Observation>,
 }
 
@@ -49,13 +52,13 @@ impl SdsChannel {
         })
     }
 
-    /// Logs `packet` and publishes it, and returns its place in the channel. An error means SDS
-    /// did not log it.
+    /// Logs `packet`, and returns its place in the channel and the record to publish. An error
+    /// means SDS did not log it.
     pub(super) fn send<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &ServiceContext<S>,
         packet: GroupV3Packet,
-    ) -> Result<StartPoint, SendError> {
+    ) -> Result<(StartPoint, SDSRecord), SendError> {
         let record = self
             .channel
             .send(packet.into_outgoing_message(), now_ms(cx))?;
@@ -64,11 +67,7 @@ impl SdsChannel {
             // `Channel::send` always stamps the header.
             lamport_timestamp: record.header.lamport_timestamp.unwrap_or_default(),
         };
-        // SDS resends a logged message, so a failed publish heals as a lost one does.
-        if let Err(e) = self.publish_record(cx, record) {
-            warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-        }
-        Ok(start)
+        Ok((start, record))
     }
 
     /// Processes an inbout message with SDS.
@@ -134,8 +133,8 @@ impl SdsChannel {
             .map_err(ChatError::generic)
     }
 
-    /// Act on SDS events in order: a released or buffered message is handed back, a record is
-    /// published. A failure warns and moves on to the next event.
+    /// Act on SDS events in order: a released or buffered message, and a record SDS sends, are
+    /// handed back. A failure warns and moves on to the next event.
     /// What SDS reports missing is fetched in one ask, once every event is handled.
     fn handle_events<S: ExternalServices>(
         &mut self,
@@ -161,23 +160,14 @@ impl SdsChannel {
                 },
                 Event::Resend(record) => {
                     observations.push(debug_events::sds_resent(&record));
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-                    }
+                    output.outgoing.push(Outgoing::Logged(record));
                 }
-                Event::Repair(record) => {
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-                    }
-                }
+                Event::Repair(record) => output.outgoing.push(Outgoing::Logged(record)),
                 // SDS logs no sync message, so it has no hint to keep.
                 Event::Sync(record) => {
                     let msg = EncryptedSdsMessage::from_record(record);
                     let env = msg.into_envelope(self.convo_id.clone());
-
-                    if let Err(e) = GroupV3Convo::publish_envelope(cx, env) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-                    }
+                    output.outgoing.push(Outgoing::Plain(env));
                 }
                 Event::MessageAcknowledged { message_id } => {
                     observations.push(Observation::Delivered(message_id))
@@ -240,7 +230,7 @@ impl SdsChannel {
     /// Publishes a record SDS logged, and gives its message the id the delivery service returned
     /// as its retrieval hint, which later histories name it by. An id the service reports later
     /// comes through `handle_delivery_report`.
-    fn publish_record<S: ExternalServices>(
+    pub(super) fn publish_record<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         record: SDSRecord,

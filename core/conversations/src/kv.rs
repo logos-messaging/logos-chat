@@ -41,7 +41,12 @@ pub struct ScopedKvStore<'a> {
     scope: Scope<'a>,
 }
 
-impl ScopedKvStore<'_> {
+impl<'a> ScopedKvStore<'a> {
+    /// The instance the scope is bound to.
+    pub fn instance(&self) -> &'a str {
+        self.scope.instance
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         self.tx.get(&self.scope, key)
     }

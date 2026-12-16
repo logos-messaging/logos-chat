@@ -11,6 +11,7 @@ use libchat::{ParticipantId, SignerKey, SignerRef};
 /// The name is a label, not the signer: a signer is an Ed25519 key, so the
 /// name travels as the credential and in [`display_name`] while the signer is
 /// generated.
+#[derive(Clone)]
 pub struct TestIdent {
     name: String,
     signer: SignerKey,
