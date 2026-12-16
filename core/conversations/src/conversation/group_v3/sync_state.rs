@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::conversation::ConvoStatus;
 
 use super::beacons::Beacons;
@@ -11,7 +13,7 @@ use super::external::Branch;
 const RIVALS_RETAINED: usize = 8;
 
 /// Where this member stands relative to the group, as far as the evidence goes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub(crate) enum SyncState {
     #[default]
@@ -43,7 +45,7 @@ impl SyncState {
 }
 
 /// The branches that left ours, and what that makes us.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SyncTracker {
     rivals: VecDeque<Branch>,
     state: SyncState,

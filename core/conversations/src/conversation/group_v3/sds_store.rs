@@ -46,10 +46,6 @@ impl ScopedLog {
     }
 
     /// The log `kv` holds.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nothing loads a GroupV3 group from the store yet")
-    )]
     pub(super) fn load(kv: ScopedKvStore<'_>) -> Result<Self, ChatError> {
         let mut entries = InMemoryStorage::default();
         for (_, value) in kv.scan_prefix(LOG_PREFIX.as_bytes())? {
@@ -128,10 +124,6 @@ pub(super) fn store_channel(
 }
 
 /// What `store_channel` last wrote into `kv`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing loads a GroupV3 group from the store yet")
-)]
 pub(super) fn load_channel(
     kv: ScopedKvStore<'_>,
 ) -> Result<(Option<StartPoint>, ChannelState), ChatError> {

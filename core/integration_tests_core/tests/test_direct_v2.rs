@@ -10,6 +10,24 @@ fn settle<const N: usize>(h: &mut TestHarness<N>) {
     }
 }
 
+/// Saro, who created the conversation, restarts. His new core loads it from DirectV2's scope,
+/// and he and Raya still hear each other.
+#[test]
+fn the_creator_keeps_the_conversation_across_a_restart() {
+    const SARO: usize = 0;
+
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = h.raya().account();
+    let convo = h.saro().create_direct_convo_v2(raya).unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+    h.restart(SARO);
+
+    h.raya().send_content(&convo, b"after the restart").unwrap();
+    h.process_until(|h| h.saro().check(&convo, b"after the restart"));
+    h.saro().send_content(&convo, b"heard you").unwrap();
+    h.process_until(|h| h.raya().check(&convo, b"heard you"));
+}
+
 /// Raya removes Saro, who created the conversation, and adds him again. Only
 /// the creator holds a DirectV2, so his Welcome must replace the group he was
 /// removed from in DirectV2's scope.

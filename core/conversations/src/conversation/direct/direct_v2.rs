@@ -7,7 +7,7 @@ use crate::{
         ConversationIdRef, Convo, ConvoBase, ConvoStatus, Debuggable, GroupV3Convo, HasStatus,
         Identified, Typed,
     },
-    service_context::ConvoContext,
+    service_context::{ConvoContext, ServiceContext, TxContext},
 };
 
 type DelegateGroup = GroupV3Convo;
@@ -26,6 +26,21 @@ impl DirectV2Convo {
     ) -> Result<Self, ChatError> {
         let inner_group = DelegateGroup::new(cx, "DM", "", signers)?;
         Ok(Self { inner_group })
+    }
+
+    /// Rebuilds the DM from its scope. See [`GroupV3Convo::load`].
+    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
+        Ok(Self {
+            inner_group: DelegateGroup::load(cx)?,
+        })
+    }
+
+    /// See [`GroupV3Convo::init`].
+    pub(crate) fn init<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+    ) -> Result<(), ChatError> {
+        self.inner_group.init(cx)
     }
 }
 

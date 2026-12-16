@@ -258,8 +258,10 @@ impl<const N: usize> TestHarness<N> {
     }
 
     /// Restarts client `i` as an app restart would: the same identity over the same store, in a
-    /// new core that holds what it loads from the store and hears nothing published before.
+    /// new core that holds what it loads from the store. It hears nothing published before, and
+    /// the old core's wakeups are gone.
     pub fn restart(&mut self, i: usize) {
+        self.wakeup_service.forget(i);
         let old = self.clients.remove(i);
         let account = old.account();
         let tolerate_inbound_errors = old.tolerate_inbound_errors;
