@@ -12,8 +12,8 @@ use components::HttpAuthClient;
 use components::basic_file_key_vault::BasicFileKeyVault;
 use crossbeam_channel::Receiver;
 use logos_chat::{
-    AuthService, ChatClient, ConversationStore, DbKey, Event, GroupV2Config, Installation, KvStore,
-    LogosConfig, P2pConfig, REGISTRY_ENDPOINT, RegistrationService, RegistryPublishMode, Transport,
+    AuthService, ChatClient, DbKey, Event, GroupV2Config, Installation, KvStore, LogosConfig,
+    P2pConfig, REGISTRY_ENDPOINT, RegistrationService, RegistryPublishMode, Transport,
 };
 
 use app::ChatApp;
@@ -255,7 +255,7 @@ where
     T: Transport,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: KvStore + ConversationStore + Send,
+    S: KvStore + Send,
 {
     let mut app = ChatApp::new(client, events, &cli.name, &cli.data)?;
 
@@ -274,7 +274,7 @@ where
     T: Transport,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: KvStore + ConversationStore + Send,
+    S: KvStore + Send,
 {
     loop {
         app.process_incoming()?;

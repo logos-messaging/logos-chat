@@ -12,14 +12,15 @@ use crate::IdentityProvider;
 use crate::causal_history::CausalHistoryStore;
 use crate::clock::Clock;
 use crate::conversation::mls_storage::{MlsAdapter, MlsPersistentPqProvider};
+use crate::core::conversation_list::ConversationList;
 use crate::errors::ChatError;
 use crate::inbox_v2::MlsIdentityProvider;
 use crate::kv::{KvTransaction, ScopedKvStore};
 use crate::service_traits::AuthService;
 use crate::service_traits::WakeupService;
-use crate::storage::{ConversationMeta, Namespace};
+use crate::storage::Namespace;
 use crate::tracked_delivery::TrackedDelivery;
-use crate::{ConversationStore, DeliveryService, KvStore, RegistrationService};
+use crate::{DeliveryService, KvStore, RegistrationService};
 
 /// Bundles the external service types (`DS`, `RS`, `CS`) behind one `S`. The
 /// `(DS, RS, CS)` tuple impl lets them still be supplied separately.
@@ -29,7 +30,7 @@ pub trait ExternalServices {
     type DS: DeliveryService;
     type RS: RegistrationService;
     type WS: WakeupService;
-    type CS: KvStore + ConversationStore;
+    type CS: KvStore;
 }
 
 impl<IP, AS, DS, RS, WS, CS> ExternalServices for (IP, AS, DS, RS, WS, CS)
@@ -39,7 +40,7 @@ where
     DS: DeliveryService,
     RS: RegistrationService,
     WS: WakeupService,
-    CS: KvStore + ConversationStore,
+    CS: KvStore,
 {
     type IP = IP;
     type AS = AS;
@@ -100,7 +101,7 @@ impl<S: ExternalServices> ServiceContext<S> {
     /// The context of one operation on `convo_id`, whose state lives under `namespace` in `store`.
     pub(crate) fn for_convo<'a>(
         &'a mut self,
-        store: &'a mut S::CS,
+        store: &'a S::CS,
         namespace: Namespace,
         convo_id: &'a str,
     ) -> ConvoContext<'a, S> {
@@ -123,16 +124,16 @@ impl<S: ExternalServices> ServiceContext<S> {
 /// the conversation opens its transactions over.
 pub(crate) struct ConvoContext<'a, S: ExternalServices> {
     pub(crate) services: &'a mut ServiceContext<S>,
-    store: &'a mut S::CS,
+    store: &'a S::CS,
     namespace: Namespace,
     convo_id: &'a str,
-    /// The type name a new conversation is recorded under once its first transaction lands.
+    /// The type name a new conversation is listed under on its first transaction.
     record: Option<&'static str>,
 }
 
 impl<S: ExternalServices> ConvoContext<'_, S> {
-    /// Records the new conversation under `type_name` once its first transaction lands, so it is
-    /// listed before anything it publishes.
+    /// Lists the new conversation under `type_name` on its first transaction, so the record lands
+    /// with the state it lists.
     pub(crate) fn recording(mut self, type_name: &'static str) -> Self {
         self.record = Some(type_name);
         self
@@ -144,16 +145,13 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
         &mut self,
         op: impl FnOnce(&mut TxContext<'_, S>) -> Result<T, ChatError>,
     ) -> Result<T, ChatError> {
-        let tx = KvTransaction::begin(&*self.store)?;
+        let tx = KvTransaction::begin(self.store)?;
         let kv = tx.scope(self.namespace, self.convo_id);
         let value = op(&mut self.services.in_transaction(kv))?;
-        tx.commit()?;
         if let Some(type_name) = self.record.take() {
-            self.store.save_conversation(&ConversationMeta {
-                local_convo_id: self.convo_id.to_string(),
-                convo_type: type_name.into(),
-            })?;
+            ConversationList::new(&tx).insert(self.convo_id, type_name)?;
         }
+        tx.commit()?;
         Ok(value)
     }
 }

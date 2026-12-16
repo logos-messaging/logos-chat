@@ -24,7 +24,7 @@ use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
 use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
 use crate::conversation::mls_groups::convo_id_for;
-use crate::conversation::{GroupConvo, GroupV3Convo, Identified as _};
+use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
 use crate::service_context::{ExternalServices, ServiceContext};
 use crate::utils::{blake2b_hex, hash_size};
@@ -134,6 +134,11 @@ fn join_scope<'a>(
     Ok((namespace, tx.scope(namespace, convo_id)))
 }
 
+/// Core's say on a join, on the transaction the join lands in: it gets the joined conversation and
+/// whether it replaces one held.
+pub(crate) type Admit<'a, S> =
+    dyn Fn(&KvTransaction<'_>, &dyn GroupConvo<S>, bool) -> Result<(), ChatError> + 'a;
+
 /// A conversation an InboxV2 invite admitted this installation to.
 pub(crate) struct Joined<S: ExternalServices> {
     pub(crate) convo: Box<dyn GroupConvo<S>>,
@@ -203,16 +208,15 @@ impl InboxV2 {
     /// so it is `Dm`; `InviteType::GroupV2` is a real group.
     ///
     /// `held` names the namespace of a conversation this installation already holds under an id,
-    /// so a re-add joins in the scope of the conversation it replaces. `admit` gets the joined
-    /// conversation's id and whether it replaces one held, and may refuse the join, which then
-    /// lands nothing.
+    /// so a re-add joins in the scope of the conversation it replaces. `admit` may refuse the
+    /// join, which then lands nothing.
     #[instrument(name = "inboxV2.handle_frame", skip_all, fields(user_id = %service_ctx.mls_identity.display_name()))]
     pub fn handle_frame<S: ExternalServices>(
         &self,
         service_ctx: &mut ServiceContext<S>,
         store: &S::CS,
         held: &dyn Fn(&str) -> Option<Namespace>,
-        admit: &dyn Fn(&str, bool) -> Result<(), ChatError>,
+        admit: &Admit<'_, S>,
         payload_bytes: &[u8],
     ) -> Result<Option<Joined<S>>, ChatError> {
         // On a broadcast transport the inbox address also receives traffic
@@ -230,7 +234,7 @@ impl InboxV2 {
         match payload {
             InviteType::GroupV1(inv) => {
                 let (convo, namespace) = self.handle_heavy_invite(service_ctx, &tx, held, inv)?;
-                admit(convo.id(), false)?;
+                admit(&tx, &convo, false)?;
                 tx.commit()?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
@@ -245,7 +249,7 @@ impl InboxV2 {
                     MemberWelcome::decode(welcome_bytes.as_slice()).map_err(ChatError::generic)?;
                 let convo =
                     GroupV2Convo::new_from_welcome(service_ctx, self.key_packages(&tx), &mw)?;
-                admit(convo.id(), false)?;
+                admit(&tx, &convo, false)?;
                 tx.commit()?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
@@ -275,7 +279,7 @@ impl InboxV2 {
                     processed,
                     start,
                 )?;
-                admit(convo.id(), replaces)?;
+                admit(&tx, &convo, replaces)?;
                 tx.commit()?;
                 // The join queued its beacon.
                 convo.publish_queued(service_ctx);

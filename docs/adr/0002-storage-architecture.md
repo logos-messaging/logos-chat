@@ -21,9 +21,9 @@ Issue #112 is the trigger: MLS group state lives in an in-memory `MemoryStorage`
 
 ## Architecture
 
-The app builds one store and hands it to the client, which passes it to the core. The store carries two independent contracts: a `KvStore` substrate for everything a conversation type owns, and typed contracts for everything else, today `ConversationStore`, the core's conversation list. Local identity storage is outside this ADR.
+The app builds one store and hands it to the client, which passes it to the core. The store carries one contract, a `KvStore` substrate, for everything libchat owns: the state of each conversation type, and the core's conversation list. Local identity storage is outside this ADR.
 
-The line between them follows how often the state changes shape. Conversation types arrive every few weeks, so what they own goes through the substrate, where a new type changes no contract. Everything else changes rarely, so it gets a typed contract a store can index and query: `ConversationStore` is the first, and state of that kind libchat persists later gets a typed contract beside it. A typed contract is not a schema mandate, so a store may back it with rows or with its own key-value layout.
+Conversation types arrive every few weeks, so what they own goes through the substrate, where a new type changes no contract. The conversation list goes through it as well. Core only lists it, checks it and loads a record by id, so a typed contract would give a store nothing to index. In the substrate, a record lands in the same transaction as the state it lists.
 
 A conversation gets a `ScopedKvStore`, the substrate's verbs with its own scope already bound; a type keeps its typed accessors and its adapters for foreign storage traits in one module, the typed layer in the diagram.
 
@@ -38,22 +38,21 @@ flowchart TB
         KV["<b>ScopedKvStore</b><br/>(key, value)"]
     end
 
-    subgraph Store["injected store: two independent contracts"]
-        CS["<b>ConversationStore</b><br/>the conversation list, typed"]
+    subgraph Store["injected store"]
         NKV["<b>KvStore</b><br/>(scope, key, value)"]
     end
 
     App --> Client
     Client --> Core
     Core --> Types
-    Core -- "typed calls" --> CS
+    Core -- "typed calls" --> Typed
     Types -- "typed calls" --> Typed
     KV -- "scope + key" --> NKV
 ```
 
 ## Decisions
 
-1. **The injected substrate addresses bytes by scope, inside a transaction.** A scope is the namespace of the owner plus the instance the value belongs to, a conversation for a conversation protocol, and every verb takes it. `begin()` opens the transaction the verbs live in, one at a time; `commit` lands it and a drop discards it. Nothing swaps transaction types at runtime, so the box `begin` returns is not polymorphism: it keeps the store's transaction type out of the types above it, so libchat's transaction, the scope handle and the MLS provider carry a lifetime and no store parameter. The price is one allocation per transaction and a virtual call per verb; an associated type moves that price onto every one of those types instead. Neither contract knows about the other.
+1. **The injected substrate addresses bytes by scope, inside a transaction.** A scope is the namespace of the owner plus the instance the value belongs to, a conversation for a conversation protocol, and every verb takes it. `begin()` opens the transaction the verbs live in, one at a time; `commit` lands it and a drop discards it. Nothing swaps transaction types at runtime, so the box `begin` returns is not polymorphism: it keeps the store's transaction type out of the types above it, so libchat's transaction, the scope handle and the MLS provider carry a lifetime and no store parameter. The price is one allocation per transaction and a virtual call per verb; an associated type moves that price onto every one of those types instead.
 
     ```rust
     /// Where a value lives: the namespace of its owner, and the instance of that owner the value belongs to.
@@ -84,13 +83,14 @@ flowchart TB
     }
     ```
 
-2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. Neither store contract lists the conversation types, so a new type changes neither. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. Key packages belong to no conversation type. They live under a namespace of their own, `KeyPackages`, with the signer id as the instance, so no type may take that name.
+2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. The substrate lists no conversation type, so a new type changes no contract. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. Key packages belong to no conversation type. They live under a namespace of their own, `KeyPackages`, with the signer id as the instance, so no type may take that name. The conversation list belongs to core. It lives under `Conversations`, with an empty instance since a store holds one list, so no type may take that name either.
 
 3. **A conversation addresses storage through a `ScopedKvStore`, never through the substrate, and opens the transactions it writes in.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Core binds the scope, since only core knows which namespace a conversation's state lives in: a DirectV2 creator who is re-added comes back as a GroupV3 conversation and keeps DirectV2's. The scope arrives in the operation's `ConvoContext`, beside the services. The conversation knows when its logic needs a transaction, so it opens one over that scope with `ConvoContext::transaction`, as many times as an operation needs. A `ScopedKvStore` exists only inside one, so a write outside an open unit is unrepresentable. One transaction is open at a time, and the substrate refuses a second: code that runs inside another type's transaction, such as the group a welcome joins inside InboxV2's, takes that transaction and never opens its own. `ServiceContext` does not carry the substrate; state outside the conversation's scope is reachable only through a typed handle to it, such as `KeyPackages`.
 
     ```rust
     // core.rs, build_convo: the one site that loads a record as the conversation type it names
-    let convo = match record.convo_type.as_str() {
+    let type_name = ConversationList::new(tx).type_name(convo_id)?.ok_or_else(|| ChatError::NoConvo(convo_id.into()))?;
+    let convo = match type_name.as_str() {
         GroupV1Convo::TYPE_NAME => {
             let kv = tx.scope(Namespace::new(GroupV1Convo::TYPE_NAME), convo_id);
             ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(&mut cx.in_transaction(kv))?))
@@ -142,7 +142,7 @@ flowchart TB
     Self::publish(cx.services, [frame])?;                                            // only now does the frame reach the wire
     ```
 
-    The conversation publishes its own frames after its own commit, since it knows which state each frame comes from; nothing holds frames for it. A type whose frames arise deep in its logic queues them itself and publishes the queue once the commit lands, as GroupV3 does with what SDS sends. A conversation may commit more than once in one operation, where each commit leaves a state it can load and go on from, and each commit's frames go out after it. A transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all: InboxV2 opens the transaction, and the group joins inside it. The record in `ConversationStore` cannot join the transaction, so a new conversation's `ConvoContext` writes it once the first transaction commits, before the conversation publishes anything, and it is deleted before the scope: a crash in between leaves state no record lists, which a purge can sweep, never a record without state.
+    The conversation publishes its own frames after its own commit, since it knows which state each frame comes from; nothing holds frames for it. A type whose frames arise deep in its logic queues them itself and publishes the queue once the commit lands, as GroupV3 does with what SDS sends. A conversation may commit more than once in one operation, where each commit leaves a state it can load and go on from, and each commit's frames go out after it. A transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all: InboxV2 opens the transaction, and the group joins inside it. A new conversation's record is written in the same transaction as its state, so the list never names a conversation whose state did not land, nor misses one whose state did.
 
 6. **App features are the app's concern.** libchat persists the state it owns; whatever the app builds on top of the client, the app stores.
 
@@ -150,5 +150,5 @@ flowchart TB
 
 Shipping a conversation type takes a name constant, an arm in core's `build_convo`, and the type's own storage module, all inside libchat. The price is that type-owned state is opaque to the store: listing is scan-and-decode, inspection sees blobs, and schema discipline moves into serialization conventions. What a store does see is the address, so it can index or partition by conversation without knowing what a single key means.
 
-`ConversationStore` changes remain breaking for stores, and that is the bet: types keep arriving, while a conversation list is close to complete. If the bet proves wrong, folding the list into a namespace converges this design onto a pure substrate.
+Stores implement the substrate alone, so a change to the conversation list is a libchat-only change too. The price is that a store cannot query the list: core reads it by scanning one scope.
 
