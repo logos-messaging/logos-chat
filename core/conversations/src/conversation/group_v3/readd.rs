@@ -18,7 +18,7 @@ use super::payloads::GroupV3External;
 use super::sealed::{self, ReAddRequest, SealedKind, SealedMessage, SealedPayload};
 use super::{GroupV3Convo, READD_WELCOME_WAIT};
 use crate::conversation::mls_utils::{EpochFingerprint, fetch_key_packages};
-use crate::service_context::{ConvoTx, ReAddTarget, ServiceContext};
+use crate::service_context::{ReAddTarget, ServiceContext, TxContext};
 use crate::{ChatError, ConvoOutcome, ExternalServices, SignerKey};
 
 /// Re-adds remembered, so a later request can't remove the fresh leaf.
@@ -216,7 +216,7 @@ impl GroupV3Convo {
     /// error. Only our current state opens, so an answered request can't replay.
     pub(super) fn receive_sealed<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         msg: SealedMessage,
     ) -> Result<ConvoOutcome, ChatError> {
         let Some(key) = self.beacons.key_for(msg.epoch, &msg.epoch_id) else {
@@ -249,7 +249,7 @@ impl GroupV3Convo {
 
     fn answer_readd<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         req: ReAddRequest,
     ) -> Result<ConvoOutcome, ChatError> {
         // Our own commit is in flight until it is finalized, and `readds` learns
@@ -320,7 +320,7 @@ impl GroupV3Convo {
     #[cfg(feature = "test-support")]
     pub(super) fn force_readd<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         signer: &SignerKey,
     ) -> Result<(), ChatError> {
         let stale = self
@@ -337,7 +337,7 @@ impl GroupV3Convo {
     /// group with nobody bound to put it back.
     fn readd<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         stale: LeafNodeIndex,
         key_packages: Vec<KeyPackage>,
     ) -> Result<(), ChatError> {

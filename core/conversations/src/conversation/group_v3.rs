@@ -50,7 +50,7 @@ use crate::conversation::{
     HasStatus, Identified, PayloadTag, Typed,
 };
 use crate::kv::ScopedKvStore;
-use crate::service_context::{ConvoContext, ConvoTx, ServiceContext};
+use crate::service_context::{ConvoContext, ServiceContext, TxContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
     ChatError, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService, ExternalServices,
@@ -164,7 +164,7 @@ impl GroupV3Convo {
     /// removed from, or one a re-add we asked for answers.
     #[instrument(name = "groupv3.new_from_welcome", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         processed: ProcessedWelcome,
         start: StartPoint,
     ) -> Result<(Self, bool), ChatError> {
@@ -194,7 +194,7 @@ impl GroupV3Convo {
     }
 
     fn initialize_group<S: ExternalServices>(
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         name: &str,
         desc: &str,
     ) -> Result<Self, ChatError> {
@@ -212,7 +212,7 @@ impl GroupV3Convo {
     /// This is used during startup to initialize the ratchet tree without waiting for consensus.
     fn add_founding_signers<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
         if self.mls_group.members().count() != 1 || self.mls_group.pending_commit().is_some() {
@@ -239,7 +239,7 @@ impl GroupV3Convo {
     /// commit is merged, or `None` when no one is new.
     fn stage_add<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<Option<Vec<AddressedEnvelope>>, ChatError> {
         // filter for duplicates and existing signers
@@ -317,7 +317,7 @@ const READD_WELCOME_WAIT: Duration = Duration::from_secs(360);
 /// Read-only, so a Welcome that fails to install leaves the held group and the
 /// pending re-add as they were.
 fn held_group_to_replace<S: ExternalServices>(
-    cx: &ConvoTx<'_, S>,
+    cx: &TxContext<'_, S>,
     staged: &StagedWelcome,
 ) -> Result<Option<MlsGroup>, ChatError> {
     let group_id = staged.group_context().group_id();
@@ -446,7 +446,7 @@ impl GroupV3Convo {
 
     fn receive_external<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
         match external::admit_frame(frame) {

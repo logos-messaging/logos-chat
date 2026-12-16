@@ -16,7 +16,7 @@ use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::inbox_v2::create_invite;
-use crate::service_context::{ConvoContext, ConvoTx, ExternalServices, ServiceContext};
+use crate::service_context::{ConvoContext, ExternalServices, ServiceContext, TxContext};
 use crate::service_traits::AuthService;
 use openmls_traits::crypto::OpenMlsCrypto;
 
@@ -71,7 +71,7 @@ impl GroupV1Convo {
     }
 
     // Create a new conversation with the creator as the only participant.
-    fn new<S: ExternalServices>(cx: &mut ConvoTx<'_, S>) -> Result<Self, ChatError> {
+    fn new<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
         let config = Self::mls_create_config();
         let mls_group = MlsGroup::new_with_group_id(
             &cx.mls(),
@@ -108,7 +108,7 @@ impl GroupV1Convo {
 
     // Constructs a new conversation upon receiving a MlsWelcome message.
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         processed: ProcessedWelcome,
     ) -> Result<Self, ChatError> {
         let provider = cx.mls();
@@ -128,7 +128,7 @@ impl GroupV1Convo {
         })
     }
 
-    pub fn load<S: ExternalServices>(cx: &mut ConvoTx<'_, S>) -> Result<Self, ChatError> {
+    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
         let convo_id = cx.convo_id().to_string();
         let group_id = group_id_for(&convo_id)?;
         let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
@@ -236,7 +236,7 @@ impl GroupV1Convo {
     /// it lands.
     fn add<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         members: &[SignerKey],
     ) -> Result<Vec<AddressedEnvelope>, ChatError> {
         if members.len() > 50 {
@@ -315,7 +315,7 @@ impl GroupV1Convo {
     fn seal_message<S: ExternalServices>(
         &mut self,
         content: &[u8],
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
     ) -> Result<(MessageId, AddressedEnvelope), ChatError> {
         let reliable = cx.services.causal.on_send(
             &self.convo_id,

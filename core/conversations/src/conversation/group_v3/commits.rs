@@ -5,7 +5,7 @@ use tracing::{info, warn};
 
 use crate::conversation::mls_groups::HasMlsConvo as _;
 use crate::conversation::mls_utils::EpochFingerprint;
-use crate::service_context::{ConvoTx, ServiceContext};
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
 use super::send::Outgoing;
@@ -59,7 +59,7 @@ impl GroupV3Convo {
     /// Call after there is confidence that all group members will apply the same commit.
     pub(super) fn finalize_deferred_commit<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         fingerprint: &EpochFingerprint,
     ) -> Result<ConvoOutcome, ChatError> {
         let deferred = self

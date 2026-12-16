@@ -1,6 +1,7 @@
 //! Bundles the services a conversation operation needs into one [`ServiceContext`], and adds the
 //! conversation's scope in the store to them for one operation as a [`ConvoContext`]. The
-//! conversation opens its transactions over that scope, each one a [`ConvoTx`].
+//! conversation opens its transactions over that scope, and works inside each one with a
+//! [`TxContext`].
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -113,8 +114,8 @@ impl<S: ExternalServices> ServiceContext<S> {
     }
 
     /// The context of one transaction on the conversation whose scope `kv` is.
-    pub(crate) fn in_transaction<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> ConvoTx<'a, S> {
-        ConvoTx { services: self, kv }
+    pub(crate) fn in_transaction<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> TxContext<'a, S> {
+        TxContext { services: self, kv }
     }
 }
 
@@ -141,7 +142,7 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
     /// A frame `op` produces goes out only after this returns.
     pub(crate) fn transaction<T>(
         &mut self,
-        op: impl FnOnce(&mut ConvoTx<'_, S>) -> Result<T, ChatError>,
+        op: impl FnOnce(&mut TxContext<'_, S>) -> Result<T, ChatError>,
     ) -> Result<T, ChatError> {
         let tx = KvTransaction::begin(&*self.store)?;
         let kv = tx.scope(self.namespace, self.convo_id);
@@ -157,15 +158,15 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
     }
 }
 
-/// One transaction of an operation on a conversation: the services, and its scope in the open
-/// transaction.
-pub(crate) struct ConvoTx<'a, S: ExternalServices> {
+/// What a conversation works with inside one of its transactions: the services, and its scope in
+/// the open transaction.
+pub(crate) struct TxContext<'a, S: ExternalServices> {
     pub(crate) services: &'a mut ServiceContext<S>,
     /// Bound to the conversation's scope for this transaction alone.
     pub(crate) kv: ScopedKvStore<'a>,
 }
 
-impl<'a, S: ExternalServices> ConvoTx<'a, S> {
+impl<'a, S: ExternalServices> TxContext<'a, S> {
     /// The conversation's id, the instance its scope is bound to.
     pub(crate) fn convo_id(&self) -> &'a str {
         self.kv.instance()

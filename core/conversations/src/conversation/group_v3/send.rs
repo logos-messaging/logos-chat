@@ -3,7 +3,7 @@ use sds::{SDSRecord, StartPoint};
 use tracing::warn;
 
 use crate::errors::SendError;
-use crate::service_context::{ConvoTx, ServiceContext};
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{
     AddressedEnvelope, ChatError, DeliveryService as _, ExternalServices, IdentityProvider as _,
     MessageId,
@@ -27,7 +27,7 @@ impl GroupV3Convo {
     /// EncodeFrame -> MlsEncrypt -> SDS -> Wrap in Envelope
     pub(super) fn send_frame<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let is_post = matches!(frame.payload, Some(GroupV3FrameType::Content(_)));
@@ -41,7 +41,7 @@ impl GroupV3Convo {
 
     fn encrypt_and_send<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let mls_message = self.mls_group.create_message(
@@ -59,7 +59,7 @@ impl GroupV3Convo {
     /// is discarded.
     pub(super) fn send_pending_commit<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         commit_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
         self.send_mls_msg(cx.services, commit_msg)

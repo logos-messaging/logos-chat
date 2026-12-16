@@ -14,7 +14,7 @@ use crate::{
         },
     },
     errors::TypeConversionError,
-    service_context::ConvoTx,
+    service_context::TxContext,
 };
 
 pub trait HasMlsConvo {
@@ -118,7 +118,7 @@ pub fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
 
 /// Creates the MLS group the conversation's id names, its state in `cx.kv`.
 pub fn create_group<S: ExternalServices>(
-    cx: &mut ConvoTx<'_, S>,
+    cx: &mut TxContext<'_, S>,
     name: &str,
     desc: &str,
 ) -> Result<MlsGroup, ChatError> {

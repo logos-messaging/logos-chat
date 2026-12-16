@@ -7,7 +7,7 @@ use prost::Message as _;
 use tracing::{debug, warn};
 
 use crate::conversation::mls_utils::EpochFingerprint;
-use crate::service_context::{ConvoTx, ServiceContext};
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{ChatError, Content, ConvoOutcome, ExternalServices, MessageId, Observation, Signer};
 
 use super::payloads::GroupV3FrameType;
@@ -19,7 +19,7 @@ impl GroupV3Convo {
     /// message through MLS, in order. A failure warns and moves on to the next message.
     pub(super) fn handle_sds_output<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         output: SdsOutput,
     ) -> Vec<Observation> {
         self.outbox.extend(output.outgoing);
@@ -51,7 +51,7 @@ impl GroupV3Convo {
     /// Handle a message SDS released.
     fn handle_sds_message_ready<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         message_id: MessageId,
         message: Option<ProtocolMessage>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -66,7 +66,7 @@ impl GroupV3Convo {
     /// and the id SDS released it under.
     fn handle_mls_protocol_msg<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
         message_id: MessageId,
         protocol_message: ProtocolMessage,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -112,7 +112,7 @@ impl GroupV3Convo {
     /// Handle the deferred messages again. Call after the epoch changes.
     pub(super) fn handle_later_epoch_msgs<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoTx<'_, S>,
+        cx: &mut TxContext<'_, S>,
     ) -> Vec<Observation> {
         let mut observations = Vec::new();
         for (message_id, message) in std::mem::take(&mut self.later_epoch_msgs) {
