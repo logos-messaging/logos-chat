@@ -3,7 +3,7 @@ pub mod group_v1;
 mod group_v2;
 mod group_v3;
 pub mod mls_extensions;
-mod mls_groups;
+pub(crate) mod mls_groups;
 pub(crate) mod mls_storage;
 pub(crate) mod mls_trace;
 mod mls_utils;
@@ -44,8 +44,9 @@ pub(crate) fn frame_id(encoded: &[u8]) -> FrameId {
 
 /// Behaviour shared by every conversation kind.
 ///
-/// An operation takes a [`ConvoContext`]: the services, and the `kv` this conversation's state
-/// lives in, bound to its scope for that call alone.
+/// An operation takes a [`ConvoContext`]: the services, and this conversation's scope in the store.
+/// The conversation opens its transactions over it, and publishes a frame only once the
+/// transaction holding its state has committed.
 pub(crate) trait Convo<S: ExternalServices>:
     Identified + Typed + Debuggable + HasStatus + ConvoBase + Send
 {

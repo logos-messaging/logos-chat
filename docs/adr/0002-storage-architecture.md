@@ -6,7 +6,7 @@
 | Issue | https://github.com/logos-messaging/libchat/issues/112 |
 | Discussion | https://github.com/logos-messaging/libchat/discussions/218 |
 | Date | 2026-08-25 |
-| Last revised | 2026-12-14 |
+| Last revised | 2026-12-15 |
 
 ## Context and Problem
 
@@ -85,7 +85,7 @@ flowchart TB
 
 2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. The substrate lists no conversation type, so a new type changes no contract. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. Key packages belong to no conversation type. They live under a namespace of their own, `KeyPackages`, with the signer id as the instance, so no type may take that name. The conversation list belongs to core. It lives under `Conversations`, with an empty instance since a store holds one list, so no type may take that name either.
 
-3. **A conversation addresses storage through a `ScopedKvStore` handed to it, never through the substrate.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Scopes are per operation: the entry point opens the transaction, the scope over it is built wherever the conversation's identity is already known, and a conversation receives a fresh one per call, so a write outside the open unit is unrepresentable. It arrives in the operation's `ConvoContext`, beside the services. `ServiceContext` does not carry the substrate; state outside the conversation's scope is reachable only through a typed handle to it, such as `KeyPackages`.
+3. **A conversation addresses storage through a `ScopedKvStore`, never through the substrate, and opens the transactions it writes in.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Core binds the scope, since only core knows which namespace a conversation's state lives in: a DirectV2 creator who is re-added comes back as a GroupV3 conversation and keeps DirectV2's. The scope arrives in the operation's `ConvoContext`, beside the services. The conversation knows when its logic needs a transaction, so it opens one over that scope with `ConvoContext::transaction`, as many times as an operation needs. A `ScopedKvStore` exists only inside one, so a write outside an open unit is unrepresentable. One transaction is open at a time, and the substrate refuses a second: code that runs inside another type's transaction, such as the group a welcome joins inside InboxV2's, takes that transaction and never opens its own. `ServiceContext` does not carry the substrate; state outside the conversation's scope is reachable only through a typed handle to it, such as `KeyPackages`.
 
     ```rust
     // core.rs, build_convo: the one site that loads a record as the conversation type it names
@@ -93,11 +93,11 @@ flowchart TB
     let convo = match type_name.as_str() {
         GroupV1Convo::TYPE_NAME => {
             let kv = tx.scope(Namespace::new(GroupV1Convo::TYPE_NAME), convo_id);
-            ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(&mut cx.for_convo(kv), convo_id.to_string())?))
+            ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(&mut cx.in_transaction(kv))?))
         }
         DirectV1Convo::TYPE_NAME => {
             let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), convo_id);
-            ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(&mut cx.for_convo(kv), convo_id.to_string())?))
+            ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(&mut cx.in_transaction(kv))?))
         }
         // GroupV2, whose MLS state stays in memory, and unknown types.
         other => return Err(ChatError::UnsupportedConvoType(other.into())),
@@ -134,18 +134,15 @@ flowchart TB
     |---|---|
     | 3 key package | the shared service |
     | every other | the conversation's scope |
-5. **Each mutating core entry point runs in one transaction, and nothing is published before it commits,** so a crash loses at worst an unsent message, never sent-but-forgotten state.
+5. **A frame is published only after the transaction holding the state it came from commits,** so a crash loses at worst an unsent message, never sent-but-forgotten state.
 
     ```rust
-    // core.rs, the shape every mutating entry point follows
-    let tx = KvTransaction::begin(&self.store)?;
-    let outcome = operation(&mut self.services, &tx); // writes land in tx, published frames are held
-    Self::record(&tx, type_name, &convo_id)?;         // a new conversation's record, in the same tx
-    Self::commit(&mut self.services, tx, outcome)?;   // commits, or drops the writes and the frames together
-    self.publish()?;                                  // only now does a frame reach the wire
+    // conversation/group_v1.rs, send_content: the shape every operation that publishes follows
+    let (message_id, frame) = cx.transaction(|cx| self.seal_message(content, cx))?; // the advanced ratchet lands
+    Self::publish(cx.services, [frame])?;                                            // only now does the frame reach the wire
     ```
 
-    Conversations publish through a delivery service that holds every frame until the core releases it, so the order does not rest on each type remembering it. One transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all. A new conversation's record is written in the same transaction as its state, so the list never names a conversation whose state did not land, nor misses one whose state did.
+    The conversation publishes its own frames after its own commit, since it knows which state each frame comes from; nothing holds frames for it. A type whose frames arise deep in its logic queues them itself and publishes the queue once the commit lands, as GroupV3 does with what SDS sends. A conversation may commit more than once in one operation, where each commit leaves a state it can load and go on from, and each commit's frames go out after it. A transaction spans scopes, so a join that reads the signer's key package and writes the group into its own scope lands whole or not at all: InboxV2 opens the transaction, and the group joins inside it. A new conversation's record is written in the same transaction as its state, so the list never names a conversation whose state did not land, nor misses one whose state did.
 
 6. **App features are the app's concern.** libchat persists the state it owns; whatever the app builds on top of the client, the app stores.
 

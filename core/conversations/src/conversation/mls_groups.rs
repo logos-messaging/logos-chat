@@ -3,17 +3,18 @@ use openmls::{
     group::{GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
     prelude::SenderRatchetConfiguration,
 };
+use openmls_traits::random::OpenMlsRand;
 
 use crate::{
     ChatError, ExternalServices, Signer,
     conversation::{
-        ConvoBase,
+        ConversationId, ConvoBase,
         mls_extensions::{
             ConvoMetaInfo, GROUP_METADATA_EXTENSION_TYPE, capabilities_with_group_metadata,
         },
     },
     errors::TypeConversionError,
-    service_context::ConvoContext,
+    service_context::TxContext,
 };
 
 pub trait HasMlsConvo {
@@ -98,10 +99,26 @@ pub fn sender_ratchet_config() -> SenderRatchetConfiguration {
     SenderRatchetConfiguration::new(OUT_OF_ORDER_TOLERANCE, default.maximum_forward_distance())
 }
 
-/// Creates the MLS group `group_id` names, its state in `cx.kv`.
+/// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
+/// scope holding it can be bound first.
+pub fn mint_convo_id(rand: &impl OpenMlsRand) -> ConversationId {
+    convo_id_for(&GroupId::random(rand))
+}
+
+/// The conversation id an MLS group id spells.
+pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
+    hex::encode(group_id.as_slice())
+}
+
+/// The MLS group id a conversation id carries.
+pub fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
+    let bytes = hex::decode(convo_id).map_err(ChatError::generic)?;
+    Ok(GroupId::from_slice(&bytes))
+}
+
+/// Creates the MLS group the conversation's id names, its state in `cx.kv`.
 pub fn create_group<S: ExternalServices>(
-    cx: &mut ConvoContext<'_, S>,
-    group_id: GroupId,
+    cx: &mut TxContext<'_, S>,
     name: &str,
     desc: &str,
 ) -> Result<MlsGroup, ChatError> {
@@ -109,7 +126,7 @@ pub fn create_group<S: ExternalServices>(
         &cx.mls(),
         &cx.services.mls_identity,
         &group_create_config(name, desc),
-        group_id,
+        group_id_for(cx.convo_id())?,
         cx.services.mls_identity.get_credential(),
     )
     .map_err(|e| ChatError::GroupCreate(e.to_string()))

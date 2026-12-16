@@ -34,7 +34,6 @@ use openmls::group::{JoinBuilder, MlsGroup, ProcessedWelcome, StagedWelcome};
 use openmls::key_packages::KeyPackage;
 use openmls::messages::Welcome;
 use openmls::prelude::GroupId;
-use openmls_traits::random::OpenMlsRand;
 use openmls_traits::storage::StorageProvider as _;
 use prost::Message;
 use sds::StartPoint;
@@ -51,7 +50,7 @@ use crate::conversation::{
     HasStatus, Identified, PayloadTag, Typed,
 };
 use crate::kv::ScopedKvStore;
-use crate::service_context::{ConvoContext, ServiceContext};
+use crate::service_context::{ConvoContext, ServiceContext, TxContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
     ChatError, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService, ExternalServices,
@@ -65,6 +64,7 @@ use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
 use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
+use self::send::Outgoing;
 use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
 
@@ -98,6 +98,8 @@ pub struct GroupV3Convo {
     convo_id: String,
     mls_group: MlsGroup,
     channel: SdsChannel,
+    /// Frames the open transaction produced, published once it lands. Empty between operations.
+    outbox: Vec<Outgoing>,
     deferred_commits: HashMap<EpochFingerprint, DeferredCommit>,
     finality: finality::Timeout,
     beacons: Beacons,
@@ -129,25 +131,17 @@ impl GroupV3Convo {
     #[instrument(name = "groupv3.new", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        convo_id: &str,
         name: &str,
         desc: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut convo = Self::initialize_group(cx, convo_id, name, desc)?;
-        convo.add_founding_signers(cx, signers)?;
+        let mut convo = cx.transaction(|cx| {
+            let mut convo = Self::initialize_group(cx, name, desc)?;
+            convo.add_founding_signers(cx, signers)?;
+            Ok(convo)
+        })?;
+        convo.publish_queued(cx.services);
         Ok(convo)
-    }
-
-    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
-    /// scope holding it can be bound first.
-    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
-        Self::convo_id_for(&GroupId::random(rand))
-    }
-
-    /// The conversation id an MLS group id spells.
-    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
-        hex::encode(group_id.as_slice())
     }
 
     /// Decrypts a Welcome far enough to name the group it admits us to. Only key packages are
@@ -170,7 +164,7 @@ impl GroupV3Convo {
     /// removed from, or one a re-add we asked for answers.
     #[instrument(name = "groupv3.new_from_welcome", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         processed: ProcessedWelcome,
         start: StartPoint,
     ) -> Result<(Self, bool), ChatError> {
@@ -200,13 +194,12 @@ impl GroupV3Convo {
     }
 
     fn initialize_group<S: ExternalServices>(
-        cx: &mut ConvoContext<'_, S>,
-        convo_id: &str,
+        cx: &mut TxContext<'_, S>,
         name: &str,
         desc: &str,
     ) -> Result<Self, ChatError> {
-        let group_id = GroupId::from_slice(&hex::decode(convo_id).map_err(ChatError::generic)?);
-        let mls_group = create_group(cx, group_id, name, desc)?;
+        // Create MlsGroup
+        let mls_group = create_group(cx, name, desc)?;
         let convo = Self::from_group(cx.services, mls_group, None)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);
@@ -219,7 +212,7 @@ impl GroupV3Convo {
     /// This is used during startup to initialize the ratchet tree without waiting for consensus.
     fn add_founding_signers<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
         if self.mls_group.members().count() != 1 || self.mls_group.pending_commit().is_some() {
@@ -246,7 +239,7 @@ impl GroupV3Convo {
     /// commit is merged, or `None` when no one is new.
     fn stage_add<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<Option<Vec<AddressedEnvelope>>, ChatError> {
         // filter for duplicates and existing signers
@@ -296,6 +289,7 @@ impl GroupV3Convo {
             convo_id,
             mls_group,
             channel,
+            outbox: Vec::new(),
             deferred_commits: HashMap::default(),
             finality: finality::Timeout::new(COMMIT_FINALIZE_TIMEOUT),
             beacons: Beacons::default(),
@@ -323,7 +317,7 @@ const READD_WELCOME_WAIT: Duration = Duration::from_secs(360);
 /// Read-only, so a Welcome that fails to install leaves the held group and the
 /// pending re-add as they were.
 fn held_group_to_replace<S: ExternalServices>(
-    cx: &ConvoContext<'_, S>,
+    cx: &TxContext<'_, S>,
     staged: &StagedWelcome,
 ) -> Result<Option<MlsGroup>, ChatError> {
     let group_id = staged.group_context().group_id();
@@ -448,12 +442,11 @@ impl GroupV3Convo {
         for peer in self.beacons.peers_at(epoch) {
             self.observe_beacon(peer);
         }
-        self.send_beacon(cx);
     }
 
     fn receive_external<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: &[u8],
     ) -> Result<ConvoOutcome, ChatError> {
         match external::admit_frame(frame) {
@@ -499,10 +492,13 @@ where
         cx: &mut ConvoContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
-        let Some(invites) = self.stage_add(cx, signers)? else {
-            return Ok(());
-        };
-        self.defer_pending_commit(cx.services, invites)
+        let added = cx.transaction(|cx| {
+            let Some(invites) = self.stage_add(cx, signers)? else {
+                return Ok(());
+            };
+            self.defer_pending_commit(cx.services, invites)
+        });
+        self.publish_landed(cx.services, added)
     }
 
     /// Removes a list of signers from the group.
@@ -527,13 +523,16 @@ where
             return Err(ChatError::NotAGroupMember);
         }
 
-        let (commit_msg, _welcome, _) = self
-            .mls_group
-            .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)
-            .map_err(ChatError::generic)?;
+        let removed = cx.transaction(|cx| {
+            let (commit_msg, _welcome, _) = self
+                .mls_group
+                .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)
+                .map_err(ChatError::generic)?;
 
-        self.send_pending_commit(cx, commit_msg)?;
-        self.defer_pending_commit(cx.services, vec![])
+            self.send_pending_commit(cx, commit_msg)?;
+            self.defer_pending_commit(cx.services, vec![])
+        });
+        self.publish_landed(cx.services, removed)
     }
 
     fn request_readd(
@@ -550,7 +549,8 @@ where
         cx: &mut ConvoContext<'_, S>,
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
-        GroupV3Convo::force_readd(self, cx, signer)
+        let forced = cx.transaction(|cx| GroupV3Convo::force_readd(self, cx, signer));
+        self.publish_landed(cx.services, forced)
     }
 }
 
@@ -565,7 +565,8 @@ where
         content: &[u8],
     ) -> Result<super::MessageId, ChatError> {
         let frame = Frame::from_content(content);
-        self.send_frame(cx, frame).map_err(Into::into)
+        let sent = cx.transaction(|cx| self.send_frame(cx, frame).map_err(Into::into));
+        self.publish_landed(cx.services, sent)
     }
 
     /// Unwrap Envelope -> SDS -> MlsDecrypt -> DecodeFrame
@@ -577,14 +578,17 @@ where
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
         let message = EncryptedSdsMessage::decode(payload)?;
-        let output = self.channel.receive(cx.services, message, delivery_info)?;
-        let observations = self.handle_sds_output(cx, output);
-        let mut outcome = ConvoOutcome {
-            observations,
-            ..self.default_outcome()
-        };
-        self.report_status(&mut outcome);
-        Ok(outcome)
+        let handled = cx.transaction(|cx| {
+            let output = self.channel.receive(cx.services, message, delivery_info)?;
+            let observations = self.handle_sds_output(cx, output);
+            let mut outcome = ConvoOutcome {
+                observations,
+                ..self.default_outcome()
+            };
+            self.report_status(&mut outcome);
+            Ok(outcome)
+        });
+        self.publish_landed(cx.services, handled)
     }
 
     #[instrument(name = "groupv3.wakeup", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.convo_id), epoch = self.mls_group.epoch().as_u64()))]
@@ -592,32 +596,34 @@ where
         cx.services
             .wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.convo_id.clone());
-        let output = self.channel.tick(cx.services);
-        let mut observations = self.handle_sds_output(cx, output);
+        let woken = cx.transaction(|cx| {
+            let output = self.channel.tick(cx.services);
+            let mut observations = self.handle_sds_output(cx, output);
 
-        let epoch = self.mls_group.epoch().as_u64();
-        if let Some(fingerprint) =
-            self.finality
-                .finalized(cx.services.clock.now(), epoch, &self.debug_data)
-        {
-            match self.finalize_deferred_commit(cx, &fingerprint) {
-                Ok(outcome) => {
-                    observations.extend(outcome.observations);
-                    observations.extend(self.handle_later_epoch_msgs(cx));
-                }
-                Err(e) => {
-                    warn!(convo = %self.convo_id, error = %e, "failed to finalize deferred commit")
+            let epoch = self.mls_group.epoch().as_u64();
+            if let Some(fingerprint) =
+                self.finality
+                    .finalized(cx.services.clock.now(), epoch, &self.debug_data)
+            {
+                match self.finalize_deferred_commit(cx, &fingerprint) {
+                    Ok(outcome) => {
+                        observations.extend(outcome.observations);
+                        observations.extend(self.handle_later_epoch_msgs(cx));
+                    }
+                    Err(e) => {
+                        warn!(convo = %self.convo_id, error = %e, "failed to finalize deferred commit")
+                    }
                 }
             }
-        }
 
-        self.send_beacon(cx.services);
-        let mut outcome = ConvoOutcome {
-            observations,
-            ..self.default_outcome()
-        };
-        self.report_status(&mut outcome);
-        Ok(outcome)
+            let mut outcome = ConvoOutcome {
+                observations,
+                ..self.default_outcome()
+            };
+            self.report_status(&mut outcome);
+            Ok(outcome)
+        });
+        self.publish_landed(cx.services, woken)
     }
 
     fn handle_delivery_report(
@@ -641,9 +647,12 @@ where
     ) -> Result<ConvoOutcome, ChatError> {
         match tag {
             RECOVERY => {
-                let mut outcome = self.receive_external(cx, payload)?;
-                self.report_status(&mut outcome);
-                Ok(outcome)
+                let handled = cx.transaction(|cx| {
+                    let mut outcome = self.receive_external(cx, payload)?;
+                    self.report_status(&mut outcome);
+                    Ok(outcome)
+                });
+                self.publish_landed(cx.services, handled)
             }
             _ => Err(ChatError::generic("unknown payload tag")),
         }

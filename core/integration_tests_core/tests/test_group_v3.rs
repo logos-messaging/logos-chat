@@ -112,6 +112,23 @@ fn groupv3_resend_heals_a_lost_message() {
     assert_eq!(contents, [b"m1", b"m2"]);
 }
 
+/// Saro's store refuses the commit of his message, so the message stays off the wire.
+#[test]
+fn groupv3_a_send_whose_commit_fails_publishes_nothing() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    assert!(wire.poll().is_none(), "a frame went out before its commit");
+}
+
 #[test]
 fn groupv3_junk_under_a_real_message_id_does_not_replace_the_message() {
     let mut harness = TestHarness::<2>::new(|_, _| {});

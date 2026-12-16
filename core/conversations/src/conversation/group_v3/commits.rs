@@ -5,9 +5,10 @@ use tracing::{info, warn};
 
 use crate::conversation::mls_groups::HasMlsConvo as _;
 use crate::conversation::mls_utils::EpochFingerprint;
-use crate::service_context::{ConvoContext, ServiceContext};
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
+use super::send::Outgoing;
 use super::{GroupV3Convo, readd, trace};
 
 /// A commit that has been generated, but not applied. Commits are either `Pending` created by this member, or `Staged`.
@@ -53,12 +54,12 @@ impl GroupV3Convo {
         self.deferred_commits.insert(fingerprint, commit);
     }
 
-    /// Incorporate the commit into the group state, and send out any payloads if necessary.
+    /// Incorporate the commit into the group state, and queue the payloads it held.
     ///
     /// Call after there is confidence that all group members will apply the same commit.
     pub(super) fn finalize_deferred_commit<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         fingerprint: &EpochFingerprint,
     ) -> Result<ConvoOutcome, ChatError> {
         let deferred = self
@@ -100,7 +101,6 @@ impl GroupV3Convo {
                 vec![]
             }
         };
-        // Recorded before the sends below, so a failed send cannot skip it.
         trace::epoch(self);
 
         // Notify Epoch history that we've updated the group state.
@@ -120,9 +120,8 @@ impl GroupV3Convo {
             "commit merged"
         );
 
-        for env in payloads {
-            Self::publish_envelope(cx.services, env)?;
-        }
+        self.outbox
+            .extend(payloads.into_iter().map(Outgoing::Plain));
 
         Ok(ConvoOutcome {
             observations: vec![Observation::SignersChanged],

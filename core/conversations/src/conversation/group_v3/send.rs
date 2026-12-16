@@ -1,15 +1,25 @@
 use openmls::framing::MlsMessageOut;
-use sds::StartPoint;
+use sds::{SDSRecord, StartPoint};
 use tracing::warn;
 
 use crate::errors::SendError;
-use crate::service_context::{ConvoContext, ServiceContext};
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{
-    AddressedEnvelope, DeliveryService as _, ExternalServices, IdentityProvider as _, MessageId,
+    AddressedEnvelope, ChatError, DeliveryService as _, ExternalServices, IdentityProvider as _,
+    MessageId,
 };
 
 use super::payloads::{GroupV3External, GroupV3FrameType, GroupV3Header, GroupV3Packet};
 use super::{Frame, GroupV3Convo, delivery_address_from_id, recovery_convo_id, trace};
+
+/// A frame waiting for the transaction holding its state to land.
+pub(super) enum Outgoing {
+    /// A record SDS logged, whose message takes the id the delivery service returns as its
+    /// retrieval hint.
+    Logged(SDSRecord),
+    /// A frame nothing tracks once it is out, such as a sync or a welcome.
+    Plain(AddressedEnvelope),
+}
 
 impl GroupV3Convo {
     /// Primary entry point to putting a Frame into the conversation.
@@ -17,7 +27,7 @@ impl GroupV3Convo {
     /// EncodeFrame -> MlsEncrypt -> SDS -> Wrap in Envelope
     pub(super) fn send_frame<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let is_post = matches!(frame.payload, Some(GroupV3FrameType::Content(_)));
@@ -31,7 +41,7 @@ impl GroupV3Convo {
 
     fn encrypt_and_send<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let mls_message = self.mls_group.create_message(
@@ -49,7 +59,7 @@ impl GroupV3Convo {
     /// is discarded.
     pub(super) fn send_pending_commit<S: ExternalServices>(
         &mut self,
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         commit_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
         self.send_mls_msg(cx.services, commit_msg)
@@ -58,18 +68,50 @@ impl GroupV3Convo {
 
     fn send_mls_msg<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &ServiceContext<S>,
         mls_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
         let header = GroupV3Header::new(cx.mls_identity.signer_key(), &self.epoch_data);
         let packet = GroupV3Packet::from_mls_message(header, mls_msg)?;
 
-        self.channel.send(cx, packet)
+        let (start, record) = self.channel.send(cx, packet)?;
+        self.outbox.push(Outgoing::Logged(record));
+        Ok(start)
+    }
+
+    /// Publishes the frames the transaction `landed` reports on queued, once it has committed, and
+    /// drops them if it failed.
+    pub(super) fn publish_landed<S: ExternalServices, T>(
+        &mut self,
+        cx: &mut ServiceContext<S>,
+        landed: Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        match &landed {
+            Ok(_) => self.publish_queued(cx),
+            Err(_) => self.outbox.clear(),
+        }
+        landed
+    }
+
+    /// Publishes the queued frames in order, then our beacon if it is due. Call once the
+    /// transaction they came from has committed. A failure warns and moves on: SDS resends a
+    /// logged record, as it does a lost one.
+    pub(crate) fn publish_queued<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+        for frame in std::mem::take(&mut self.outbox) {
+            let published = match frame {
+                Outgoing::Logged(record) => self.channel.publish_record(cx, record),
+                Outgoing::Plain(env) => Self::publish_envelope(cx, env),
+            };
+            if let Err(e) = published {
+                warn!(convo = %self.convo_id, error = %e, "failed to publish a frame");
+            }
+        }
+        self.send_beacon(cx);
     }
 
     /// Send our beacon once it is due. A failure is retried on a later tick
     /// rather than failing the operation that changed the epoch.
-    pub(super) fn send_beacon<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+    fn send_beacon<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         let now = cx.clock.now();
         let Some(beacon) = self.beacons.due(now) else {
             return;

@@ -11,18 +11,18 @@ const INSTANCE: &str = "";
 /// The conversations core restores after a restart, each under its type's name.
 ///
 /// Read and written on the open transaction, so a record lands together with the state it lists.
-pub(super) struct ConversationList<'a> {
+pub(crate) struct ConversationList<'a> {
     kv: ScopedKvStore<'a>,
 }
 
 impl<'a> ConversationList<'a> {
-    pub(super) fn new(tx: &'a KvTransaction<'_>) -> Self {
+    pub(crate) fn new(tx: &'a KvTransaction<'_>) -> Self {
         Self {
             kv: tx.scope(NAMESPACE, INSTANCE),
         }
     }
 
-    pub(super) fn insert(&self, convo_id: &str, type_name: &str) -> Result<(), StorageError> {
+    pub(crate) fn insert(&self, convo_id: &str, type_name: &str) -> Result<(), StorageError> {
         self.kv.put(convo_id.as_bytes(), type_name.as_bytes())
     }
 

@@ -22,10 +22,9 @@ impl DirectV2Convo {
     /// Create a new DM
     pub fn create<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        convo_id: &str,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let inner_group = DelegateGroup::new(cx, convo_id, "DM", "", signers)?;
+        let inner_group = DelegateGroup::new(cx, "DM", "", signers)?;
         Ok(Self { inner_group })
     }
 }

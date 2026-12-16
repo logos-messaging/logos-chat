@@ -11,19 +11,19 @@ use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
 use tracing::{debug, warn};
 
+use crate::conversation::mls_groups::group_id_for;
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
-use crate::conversation::{ConversationId, ConversationIdRef, MessageId};
+use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
-use crate::inbox_v2::invite_user;
-use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
+use crate::inbox_v2::create_invite;
+use crate::service_context::{ConvoContext, ExternalServices, ServiceContext, TxContext};
 use crate::service_traits::AuthService;
 use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::random::OpenMlsRand;
 
 use crate::types::{ConvoMetadata, DebugData};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
-    DeliveryInfo, DeliveryService, IdentityProvider,
+    AddressedEnvelope, DeliveryInfo, DeliveryService, IdentityProvider,
     conversation::{
         ChatError, Convo, ConvoBase, Debuggable, GroupConvo, HasStatus, Identified, Typed,
     },
@@ -55,37 +55,33 @@ impl std::fmt::Debug for GroupV1Convo {
 }
 
 impl GroupV1Convo {
-    /// A fresh conversation id, the hex of a random MLS group id, minted before the group so the
-    /// scope holding it can be bound first.
-    pub fn mint_id(rand: &impl OpenMlsRand) -> ConversationId {
-        Self::convo_id_for(&GroupId::random(rand))
-    }
-
-    /// The conversation id an MLS group id spells.
-    pub fn convo_id_for(group_id: &GroupId) -> ConversationId {
-        hex::encode(group_id.as_slice())
-    }
-
-    /// The MLS group id a conversation id carries.
-    fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
-        let bytes = hex::decode(convo_id).map_err(ChatError::generic)?;
-        Ok(GroupId::from_slice(&bytes))
+    /// Creates the group with `members` added, and sends their welcomes and the commit once the
+    /// group has landed.
+    pub fn create<S: ExternalServices>(
+        cx: &mut ConvoContext<'_, S>,
+        members: &[SignerKey],
+    ) -> Result<Self, ChatError> {
+        let (convo, frames) = cx.transaction(|cx| {
+            let mut convo = Self::new(cx)?;
+            let frames = convo.add(cx, members)?;
+            Ok((convo, frames))
+        })?;
+        Self::publish(cx.services, frames)?;
+        Ok(convo)
     }
 
     // Create a new conversation with the creator as the only participant.
-    pub fn new<S: ExternalServices>(
-        cx: &mut ConvoContext<'_, S>,
-        convo_id: ConversationId,
-    ) -> Result<Self, ChatError> {
+    fn new<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
         let config = Self::mls_create_config();
         let mls_group = MlsGroup::new_with_group_id(
             &cx.mls(),
             &cx.services.mls_identity,
             &config,
-            Self::group_id_for(&convo_id)?,
+            group_id_for(cx.convo_id())?,
             cx.services.mls_identity.get_credential(),
         )
         .map_err(ChatError::generic)?;
+        let convo_id = hex::encode(mls_group.group_id().as_slice());
         Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
         Ok(Self {
@@ -112,7 +108,7 @@ impl GroupV1Convo {
 
     // Constructs a new conversation upon receiving a MlsWelcome message.
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut ConvoContext<'_, S>,
+        cx: &mut TxContext<'_, S>,
         processed: ProcessedWelcome,
     ) -> Result<Self, ChatError> {
         let provider = cx.mls();
@@ -122,7 +118,7 @@ impl GroupV1Convo {
             .into_group(&provider)
             .map_err(ChatError::generic)?;
 
-        let convo_id = Self::convo_id_for(mls_group.group_id());
+        let convo_id = hex::encode(mls_group.group_id().as_slice());
         Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
         Ok(Self {
@@ -132,11 +128,9 @@ impl GroupV1Convo {
         })
     }
 
-    pub fn load<S: ExternalServices>(
-        cx: &mut ConvoContext<'_, S>,
-        convo_id: ConversationId,
-    ) -> Result<Self, ChatError> {
-        let group_id = Self::group_id_for(&convo_id)?;
+    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
+        let convo_id = cx.convo_id().to_string();
+        let group_id = group_id_for(&convo_id)?;
         let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
             .map_err(ChatError::generic)?
             .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
@@ -238,11 +232,91 @@ impl GroupV1Convo {
         Ok(keypkg)
     }
 
-    fn send_message<S: ExternalServices>(
+    /// Adds `members` in a merged commit, and returns their welcomes and the commit to send once
+    /// it lands.
+    fn add<S: ExternalServices>(
+        &mut self,
+        cx: &mut TxContext<'_, S>,
+        members: &[SignerKey],
+    ) -> Result<Vec<AddressedEnvelope>, ChatError> {
+        if members.len() > 50 {
+            // This is a temporary limit that originates from the De-MLS epoch time.
+            return Err(ChatError::Protocol(
+                "Cannot add more than 50 Members at a time".into(),
+            ));
+        }
+
+        // Skip signers already seated, ours included, or named twice: MLS
+        // refuses a second leaf for one signature key.
+        let mut seated: HashSet<SignerKey> = self
+            .mls_group
+            .members()
+            .map(|m| SignerKey::from(m.signature_key.as_slice()))
+            .collect();
+        let members: Vec<&SignerKey> = members
+            .iter()
+            .filter(|&signer| {
+                let fresh = seated.insert(signer.clone());
+                if !fresh {
+                    tracing::warn!(
+                        convo = %self.convo_id,
+                        %signer,
+                        "skipping a seated or repeated signer"
+                    );
+                }
+                fresh
+            })
+            .collect();
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Members are signer (installation) ids: one KeyPackage each, one MLS
+        // leaf each. A caller inviting an account passes every signer id the
+        // account's directory bundle lists.
+        let mut keypkgs = Vec::with_capacity(members.len());
+        for ident in &members {
+            keypkgs.push(self.key_package_for_signer(
+                ident,
+                &cx.services.crypto,
+                &cx.services.registry,
+                &cx.services.auth,
+            )?);
+        }
+
+        // add_members returns:
+        //   commit      — the Commit message Alice broadcasts to all members
+        //   welcome     — the Welcome message sent privately to each new joiner
+        //   _group_info — used for external joins; ignore for now
+        let (commit, welcome, _group_info) = self
+            .mls_group
+            .add_members(
+                &cx.mls(),
+                &cx.services.mls_identity,
+                keypkgs.iter().as_slice(),
+            )
+            .map_err(ChatError::generic)?;
+
+        self.mls_group
+            .merge_pending_commit(&cx.mls())
+            .map_err(ChatError::generic)?;
+
+        // TODO: (P3) Evaluate privacy/performance implications of an aggregated Welcome for multiple users
+        let mut frames = members
+            .into_iter()
+            .map(|signer| create_invite(signer, &welcome))
+            .collect::<Result<Vec<_>, _>>()?;
+        frames.push(self.envelope(commit.to_bytes()?));
+        Ok(frames)
+    }
+
+    /// Encrypts `content`, and returns its id and the frame to send once the advanced ratchet
+    /// lands.
+    fn seal_message<S: ExternalServices>(
         &mut self,
         content: &[u8],
-        cx: &mut ConvoContext<'_, S>,
-    ) -> Result<MessageId, ChatError> {
+        cx: &mut TxContext<'_, S>,
+    ) -> Result<(MessageId, AddressedEnvelope), ChatError> {
         let reliable = cx.services.causal.on_send(
             &self.convo_id,
             cx.services.mls_identity.signer_key(),
@@ -256,16 +330,11 @@ impl GroupV1Convo {
             .map_err(ChatError::generic)?;
 
         let msg_bytes = mls_message_out.to_bytes()?;
-        self.send_payload(cx.services, msg_bytes)?;
-        Ok(reliable.message_id)
+        Ok((reliable.message_id, self.envelope(msg_bytes)))
     }
 
-    // Publish outbound payloads to the DeliveryService
-    fn send_payload<S: ExternalServices>(
-        &mut self,
-        cx: &mut ServiceContext<S>,
-        msg_bytes: Vec<u8>,
-    ) -> Result<(), ChatError> {
+    /// Wraps an MLS message for the delivery service, and remembers it so its echo is dropped.
+    fn envelope(&mut self, msg_bytes: Vec<u8>) -> AddressedEnvelope {
         // Hash and Cache to detect inbound messages
         let msg_hash = blake2b_hex::<hash_size::MessageId>(&[&msg_bytes]);
         self.outbound_msgs.push_back(msg_hash);
@@ -282,13 +351,20 @@ impl GroupV1Convo {
                 })),
             },
         };
-        let env = aep.into_envelope(self.convo_id.clone());
+        aep.into_envelope(self.convo_id.clone())
+    }
 
-        // Send via DS
-        cx.ds
-            .publish(env)
-            .map_err(|e| ChatError::Delivery(e.to_string()))
-            .map(drop)
+    /// Publishes frames whose state has landed.
+    fn publish<S: ExternalServices>(
+        cx: &mut ServiceContext<S>,
+        frames: impl IntoIterator<Item = AddressedEnvelope>,
+    ) -> Result<(), ChatError> {
+        for frame in frames {
+            cx.ds
+                .publish(frame)
+                .map_err(|e| ChatError::Delivery(e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -322,7 +398,9 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         cx: &mut ConvoContext<'_, S>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
-        self.send_message(content, cx)
+        let (message_id, frame) = cx.transaction(|cx| self.seal_message(content, cx))?;
+        Self::publish(cx.services, [frame])?;
+        Ok(message_id)
     }
 
     fn handle_payload(
@@ -366,59 +444,65 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
             return Ok(ConvoOutcome::empty(self.id().to_string()));
         }
 
-        // OpenMLS stores the advanced message secrets before it validates a message, so a message
-        // it refuses is dropped with Ok and the transaction keeps them.
-        let processed = match self.mls_group.process_message(&cx.mls(), protocol_message) {
-            Ok(processed) => processed,
-            Err(
-                e @ (ProcessMessageError::StorageError(_) | ProcessMessageError::LibraryError(_)),
-            ) => {
-                return Err(ChatError::generic(e));
-            }
-            Err(e) => {
-                warn!(convo = %self.convo_id, error = %e, "dropping refused message");
-                return Ok(ConvoOutcome::empty(self.id().to_string()));
-            }
-        };
-
-        // Resolved before `into_content` consumes the message. An application
-        // message does not change the tree, so its sender's leaf is current.
-        let sender = match processed.sender() {
-            Sender::Member(index) => self.mls_group.member_at(*index),
-            _ => None,
-        };
-        let content = match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(msg) => {
-                let Ok(reliable) = ReliablePayload::decode(msg.into_bytes().as_slice()) else {
-                    warn!(convo = %self.convo_id, "dropping message without a payload");
+        cx.transaction(|cx| {
+            // OpenMLS stores the advanced message secrets before it validates a message, so a message
+            // it refuses is dropped with Ok and the transaction keeps them.
+            let processed = match self.mls_group.process_message(&cx.mls(), protocol_message) {
+                Ok(processed) => processed,
+                Err(
+                    e @ (ProcessMessageError::StorageError(_)
+                    | ProcessMessageError::LibraryError(_)),
+                ) => {
+                    return Err(ChatError::generic(e));
+                }
+                Err(e) => {
+                    warn!(convo = %self.convo_id, error = %e, "dropping refused message");
                     return Ok(ConvoOutcome::empty(self.id().to_string()));
-                };
-                cx.services.causal.on_receive(&self.convo_id, &reliable);
-                sender
-                    .map(|leaf| {
-                        Signer::from_leaf(&leaf.signature_key, leaf.credential.serialized_content())
-                    })
-                    .and_then(|member| member.require_valid(&cx.services.auth))
-                    .map(|sender| Content {
-                        bytes: reliable.content.to_vec(),
-                        sender,
-                        message_id: reliable.message_id.clone(),
-                    })
-            }
-            ProcessedMessageContent::StagedCommitMessage(commit) => {
-                self.mls_group
-                    .merge_staged_commit(&cx.mls(), *commit)
-                    .map_err(ChatError::generic)?;
-                None
-            }
-            _ => {
-                // TODO: (P2) Log unknown message type
-                None
-            }
-        };
-        Ok(ConvoOutcome {
-            convo_id: self.id().to_string(),
-            observations: content.into_iter().map(Observation::Content).collect(),
+                }
+            };
+
+            // Resolved before `into_content` consumes the message. An application
+            // message does not change the tree, so its sender's leaf is current.
+            let sender = match processed.sender() {
+                Sender::Member(index) => self.mls_group.member_at(*index),
+                _ => None,
+            };
+            let content = match processed.into_content() {
+                ProcessedMessageContent::ApplicationMessage(msg) => {
+                    let Ok(reliable) = ReliablePayload::decode(msg.into_bytes().as_slice()) else {
+                        warn!(convo = %self.convo_id, "dropping message without a payload");
+                        return Ok(ConvoOutcome::empty(self.id().to_string()));
+                    };
+                    cx.services.causal.on_receive(&self.convo_id, &reliable);
+                    sender
+                        .map(|leaf| {
+                            Signer::from_leaf(
+                                &leaf.signature_key,
+                                leaf.credential.serialized_content(),
+                            )
+                        })
+                        .and_then(|member| member.require_valid(&cx.services.auth))
+                        .map(|sender| Content {
+                            bytes: reliable.content.to_vec(),
+                            sender,
+                            message_id: reliable.message_id.clone(),
+                        })
+                }
+                ProcessedMessageContent::StagedCommitMessage(commit) => {
+                    self.mls_group
+                        .merge_staged_commit(&cx.mls(), *commit)
+                        .map_err(ChatError::generic)?;
+                    None
+                }
+                _ => {
+                    // TODO: (P2) Log unknown message type
+                    None
+                }
+            };
+            Ok(ConvoOutcome {
+                convo_id: self.id().to_string(),
+                observations: content.into_iter().map(Observation::Content).collect(),
+            })
         })
     }
 
@@ -439,79 +523,13 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
 }
 
 impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
-    // add_members returns:
-    //   commit      — the Commit message Alice broadcasts to all members
-    //   welcome     — the Welcome message sent privately to each new joiner
-    //   _group_info — used for external joins; ignore for now
     fn add_signer(
         &mut self,
         cx: &mut ConvoContext<'_, S>,
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
-        if members.len() > 50 {
-            // This is a temporary limit that originates from the De-MLS epoch time.
-            return Err(ChatError::Protocol(
-                "Cannot add more than 50 Members at a time".into(),
-            ));
-        }
-
-        // Skip signers already seated, ours included, or named twice: MLS
-        // refuses a second leaf for one signature key.
-        let mut seated: HashSet<SignerKey> = self
-            .mls_group
-            .members()
-            .map(|m| SignerKey::from(m.signature_key.as_slice()))
-            .collect();
-        let members: Vec<&SignerKey> = members
-            .iter()
-            .filter(|&signer| {
-                let fresh = seated.insert(signer.clone());
-                if !fresh {
-                    tracing::warn!(
-                        convo = %self.convo_id,
-                        %signer,
-                        "skipping a seated or repeated signer"
-                    );
-                }
-                fresh
-            })
-            .collect();
-        if members.is_empty() {
-            return Ok(());
-        }
-
-        // Members are signer (installation) ids: one KeyPackage each, one MLS
-        // leaf each. A caller inviting an account passes every signer id the
-        // account's directory bundle lists.
-        let mut keypkgs = Vec::with_capacity(members.len());
-        for ident in &members {
-            keypkgs.push(self.key_package_for_signer(
-                ident,
-                &cx.services.crypto,
-                &cx.services.registry,
-                &cx.services.auth,
-            )?);
-        }
-
-        let (commit, welcome, _group_info) = self
-            .mls_group
-            .add_members(
-                &cx.mls(),
-                &cx.services.mls_identity,
-                keypkgs.iter().as_slice(),
-            )
-            .map_err(ChatError::generic)?;
-
-        self.mls_group
-            .merge_pending_commit(&cx.mls())
-            .map_err(ChatError::generic)?;
-
-        // TODO: (P3) Evaluate privacy/performance implications of an aggregated Welcome for multiple users
-        for signer in members {
-            invite_user(&mut cx.services.ds, signer, &welcome)?;
-        }
-
-        self.send_payload(cx.services, commit.to_bytes()?)
+        let frames = cx.transaction(|cx| self.add(cx, members))?;
+        Self::publish(cx.services, frames)
     }
 
     /// Commits the removal in-call, the mirror of `add_member`: the named
@@ -541,18 +559,21 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
             return Err(ChatError::NotAGroupMember);
         }
 
-        let (commit, _welcome, _group_info) = self
-            .mls_group
-            .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)
-            .map_err(ChatError::generic)?;
+        let frame = cx.transaction(|cx| {
+            let (commit, _welcome, _group_info) = self
+                .mls_group
+                .remove_members(&cx.mls(), &cx.services.mls_identity, &leaves)
+                .map_err(ChatError::generic)?;
 
-        self.mls_group
-            .merge_pending_commit(&cx.mls())
-            .map_err(ChatError::generic)?;
+            self.mls_group
+                .merge_pending_commit(&cx.mls())
+                .map_err(ChatError::generic)?;
 
+            Ok(self.envelope(commit.to_bytes()?))
+        })?;
         // The commit was sealed at the pre-removal epoch, so the members it
         // ejects can still read it and learn they are out.
-        self.send_payload(cx.services, commit.to_bytes()?)
+        Self::publish(cx.services, [frame])
     }
 }
 
