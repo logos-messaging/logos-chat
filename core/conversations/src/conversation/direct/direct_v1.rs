@@ -5,7 +5,7 @@ use crate::{
     conversation::{
         ConversationIdRef, Convo, ConvoBase, Debuggable, GroupV1Convo, HasStatus, Identified, Typed,
     },
-    service_context::ConvoContext,
+    service_context::{ConvoContext, TxContext},
 };
 
 type DelegateGroup = GroupV1Convo;
@@ -26,6 +26,12 @@ impl DirectV1Convo {
     ) -> Result<Self, ChatError> {
         let inner_group = DelegateGroup::create(cx, members)?;
         Ok(Self { inner_group })
+    }
+
+    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
+        Ok(Self {
+            inner_group: DelegateGroup::load(cx)?,
+        })
     }
 }
 
