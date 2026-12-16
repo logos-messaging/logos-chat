@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::conversation::ConversationId;
 use crate::errors::SendError;
+use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
 use crate::{
     ChatError, DeliveryInfo, DeliveryMsgId, DeliveryService as _, ExternalServices,
@@ -12,6 +13,7 @@ use crate::{
 };
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
+use super::sds_store::{self, ScopedLog};
 use super::send::Outgoing;
 use super::{debug_events, delivery_address_from_id};
 
@@ -19,7 +21,9 @@ pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// GroupV3's packets over SDS: orders, resends and fetches them, and hands back what SDS sends.
 pub(super) struct SdsChannel {
-    channel: Channel,
+    channel: Channel<ScopedLog>,
+    /// The commit that added us, `None` for the group's creator.
+    start: Option<StartPoint>,
     convo_id: ConversationId,
 }
 
@@ -45,11 +49,20 @@ impl SdsChannel {
         // messages as their own.
         let mut config = Config::new(cx.mls_identity.signer_key().to_string(), convo_id);
         config.repair = None;
-        config.start = start;
+        config.start = start.clone();
         Ok(Self {
-            channel: Channel::new(config).map_err(ChatError::generic)?,
+            channel: Channel::with_storage(config, ScopedLog::default())
+                .map_err(ChatError::generic)?,
+            start,
             convo_id: convo_id.to_owned(),
         })
+    }
+
+    /// Writes the channel into the group's scope: the log entries that changed, and the rest
+    /// whole.
+    pub(super) fn store(&mut self, kv: ScopedKvStore<'_>) -> Result<(), ChatError> {
+        self.channel.storage_mut().store(kv)?;
+        sds_store::store_channel(kv, self.start.as_ref(), self.channel.state())
     }
 
     /// Logs `packet`, and returns its place in the channel and the record to publish. An error

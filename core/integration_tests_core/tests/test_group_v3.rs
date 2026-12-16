@@ -4,6 +4,7 @@ use std::time::Duration;
 use integration_tests_core::TestHarness;
 use libchat::DeliveryService as _;
 use libchat::test_support::group_v3_wire;
+use libchat::{KvTransaction, Namespace};
 use tracing::info;
 
 #[test]
@@ -54,6 +55,21 @@ fn create_group(harness: &mut TestHarness<2>) -> String {
         .expect("saro create group");
     harness.process_until_label("Raya join", |h| h.raya().convo_count() == 1);
     convo_id
+}
+
+/// Saro's group keeps its SDS channel in the group's scope: his message in the log, and the rest of
+/// the channel beside it.
+#[test]
+fn groupv3_keeps_its_sds_channel_in_the_groups_scope() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let message_id = harness.saro().send_content(&convo_id, b"logged").unwrap();
+
+    let tx = KvTransaction::begin(harness.saro().store()).unwrap();
+    let kv = tx.scope(Namespace::new("GroupV3"), &convo_id);
+    assert!(kv.get(b"sds/channel").unwrap().is_some());
+    let entry = format!("sds/log/{message_id}");
+    assert!(kv.get(entry.as_bytes()).unwrap().is_some());
 }
 
 #[test]
