@@ -196,19 +196,15 @@ impl SdsChannel {
                         &missing_dependencies,
                         &buffered_dependencies,
                     ));
-                    to_fetch.extend(fetchable(missing_dependencies));
                 }
                 // When two commits are made at the same time and we lose one, only a peer's sync
                 // can tell us about it, because no other message points to it in time. So we fetch
-                // what the sync names. Otherwise we finalize a different commit than the rest of
-                // the group, and that is a fork.
+                // what SDS reports from the sync too. Otherwise we finalize a different commit than
+                // the rest of the group, and that is a fork.
                 // TODO: this works only if a peer syncs before the finalize timer fires, and a
                 // small group doesn't guarantee that. Sending a sync soon after a commit arrives
                 // would close the gap.
-                Event::SyncNamesMissing {
-                    missing_dependencies,
-                    ..
-                } => to_fetch.extend(fetchable(missing_dependencies)),
+                Event::Retrieve(missing) => to_fetch.extend(fetchable(missing)),
                 Event::MessageIgnored { message_id, reason } => {
                     observations.push(debug_events::sds_ignored(message_id, reason))
                 }

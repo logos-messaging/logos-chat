@@ -34,8 +34,8 @@ rand = "0.9"
 # sds's tick takes a rand 0.10 RNG.
 rand_0_10 = { package = "rand", version = "0.10" }
 rand_core = { version = "0.6" }
-# sds-rs#14 (SyncNamesMissing), not merged yet. TODO: pin the merged revision.
-sds = { git = "https://github.com/logos-messaging/sds-rs", rev = "c29c06b62b2583e08e2dad15aa04d3ed2b047c83" }
+# sds-rs#15 (Retrieve), not merged yet. TODO: pin the merged revision.
+sds = { git = "https://github.com/logos-messaging/sds-rs", rev = "79a63b8a8e9943565b8275acb5594a07e1297e7f" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.17"
