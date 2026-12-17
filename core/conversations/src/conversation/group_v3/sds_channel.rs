@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use openmls::group::MlsGroup;
 use sds::{Channel, Config, Event, SDSRecord, StartPoint};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::conversation::ConversationId;
 use crate::errors::SendError;
@@ -105,8 +105,15 @@ impl SdsChannel {
         message: EncryptedSdsMessage,
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<SdsOutput, ChatError> {
-        let record = message.try_into_record()?;
         let mut output = SdsOutput::default();
+        // Not ours to read: an outsider's, or sealed under a key we never held or dropped.
+        let record = match message.open(&self.keys) {
+            Ok(record) => record,
+            Err(e) => {
+                debug!(convo = %self.convo_id, error = %e, "dropping an sds message we cannot open");
+                return Ok(output);
+            }
+        };
         // SDS keeps the first record under an id, so a forged one would cause a real message to be dropped.
         if let Some(content) = &record.content
             && message_id_for(content) != record.header.message_id
@@ -198,11 +205,8 @@ impl SdsChannel {
                 }
                 // SDS logs no sync message, so it has no hint to keep.
                 Event::Sync(record) => {
-                    let msg = EncryptedSdsMessage::from_record(record);
-                    let env = msg.into_envelope(self.convo_id.clone());
-
-                    if let Err(e) = GroupV3Convo::publish_envelope(cx, env) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
+                    if let Err(e) = self.publish_sync(cx, record) {
+                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds sync");
                     }
                 }
                 Event::MessageAcknowledged { message_id } => {
@@ -263,6 +267,18 @@ impl SdsChannel {
         None
     }
 
+    /// Publishes a sync, which SDS does not log.
+    fn publish_sync<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+        record: SDSRecord,
+    ) -> Result<(), SendError> {
+        let env = EncryptedSdsMessage::seal(record, &self.keys)
+            .map_err(|e| SendError::SealHeader(e.to_string()))?
+            .into_envelope(self.convo_id.clone());
+        GroupV3Convo::publish_envelope(cx, env)
+    }
+
     /// Publishes a record SDS logged, and gives its message the id the delivery service returned
     /// as its retrieval hint, which later histories name it by. An id the service reports later
     /// comes through `handle_delivery_report`.
@@ -272,7 +288,9 @@ impl SdsChannel {
         record: SDSRecord,
     ) -> Result<(), SendError> {
         let message_id = record.header.message_id.clone();
-        let env = EncryptedSdsMessage::from_record(record).into_envelope(self.convo_id.clone());
+        let env = EncryptedSdsMessage::seal(record, &self.keys)
+            .map_err(|e| SendError::SealHeader(e.to_string()))?
+            .into_envelope(self.convo_id.clone());
         let published = cx
             .ds
             .publish_tracked(env, &self.convo_id, &message_id)

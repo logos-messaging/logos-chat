@@ -6,6 +6,7 @@ use sds::SDSRecord;
 use crate::AddressedEnvelope;
 
 use super::super::delivery_address_from_id;
+use super::super::sds_fs::{HeaderError, ReliabilityKeys};
 
 #[derive(Clone, PartialEq, Message)]
 pub struct EncryptedSdsMessage {
@@ -16,19 +17,39 @@ pub struct EncryptedSdsMessage {
 }
 
 impl EncryptedSdsMessage {
-    pub fn from_record(record: SDSRecord) -> Self {
-        Self {
-            encrypted_sds_header: SdsHeader::from(record.header).encode_to_vec().into(),
-            payload: record.content.unwrap_or_default().into(),
-        }
+    /// Seals `record`'s header under our epoch's reliability key, bound to its content.
+    pub fn seal(record: SDSRecord, keys: &ReliabilityKeys) -> Result<Self, HeaderError> {
+        let payload: Bytes = record.content.unwrap_or_default().into();
+        let header = SdsHeader::from(record.header).encode_to_vec();
+        Ok(Self {
+            encrypted_sds_header: keys.seal(&header, &payload)?.into(),
+            payload,
+        })
     }
 
-    pub fn try_into_record(self) -> Result<SDSRecord, prost::DecodeError> {
+    /// Opens the header with any reliability key we hold.
+    pub fn open(self, keys: &ReliabilityKeys) -> Result<SDSRecord, HeaderError> {
+        let header = keys.open(&self.encrypted_sds_header, &self.payload)?;
+        let header = SdsHeader::decode(header.as_slice()).map_err(|_| HeaderError::Malformed)?;
         let content = self.payload;
         Ok(SDSRecord {
-            header: SdsHeader::decode(self.encrypted_sds_header)?.into(),
+            header: header.into(),
             content: (!content.is_empty()).then(|| content.into()),
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn into_payload(self) -> Bytes {
+        self.payload
+    }
+
+    /// The same sealed header over another payload.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_payload(self, payload: impl Into<Bytes>) -> Self {
+        Self {
+            payload: payload.into(),
+            ..self
+        }
     }
 
     pub fn into_envelope(self, convo_id: String) -> AddressedEnvelope {
@@ -144,7 +165,7 @@ mod tests {
             content: Some(vec![7]),
         };
 
-        let message = EncryptedSdsMessage::from_record(record.clone());
+        let header = SdsHeader::from(record.header.clone()).encode_to_vec();
 
         let expected = [
             0x0a, 1, b'a', // 1: sender_id
@@ -155,7 +176,9 @@ mod tests {
             0x62, 1, 9, // 12: bloom_filter
             0x6a, 3, 0x0a, 1, b'f', // 13: repair_request
         ];
-        assert_eq!(message.encrypted_sds_header, expected[..]);
-        assert_eq!(message.try_into_record().unwrap(), record);
+        assert_eq!(header, expected);
+        let keys = ReliabilityKeys::for_test(1, 1..=1);
+        let message = EncryptedSdsMessage::seal(record.clone(), &keys).unwrap();
+        assert_eq!(message.open(&keys).unwrap(), record);
     }
 }

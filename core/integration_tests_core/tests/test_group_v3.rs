@@ -4,6 +4,7 @@ use std::time::Duration;
 use integration_tests_core::TestHarness;
 use libchat::DeliveryService as _;
 use libchat::test_support::group_v3_wire;
+use libchat::{DebugEvent, Observation, PayloadOutcome};
 use tracing::info;
 
 #[test]
@@ -655,4 +656,102 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
             .group_signers(&convo_id)
             .expect("raya signers"),
     );
+}
+
+#[test]
+fn groupv3_sds_header_is_sealed_on_the_wire() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    let message_id = harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send");
+    let (sent, _) = wire.poll().expect("saro's message");
+
+    let signer = harness.saro().signer_key().to_string();
+    let contains = |needle: &str| sent.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(!contains(&message_id.to_string()), "message id on the wire");
+    assert!(!contains(&signer), "sender id on the wire");
+    harness.process_until_label("raya still reads it", |h| h.raya().check(&convo_id, b"hi"));
+}
+
+/// Every `(signer, message id)` whose SDS header that signer opened.
+type OpenedHeaders = std::rc::Rc<std::cell::RefCell<Vec<(libchat::SignerKey, String)>>>;
+
+/// Pax is removed at epoch R. Keys derive LAG = 4 epochs ahead, so Pax reads the headers of
+/// epochs R to R + 3 and none after.
+#[test]
+fn groupv3_removed_member_stops_reading_headers_lag_epochs_later() {
+    const SARO: usize = 0;
+    const PAX: usize = 2;
+    let opened = OpenedHeaders::default();
+    let record = opened.clone();
+    let mut harness = TestHarness::<7>::new(move |client, outcome| {
+        let PayloadOutcome::Convo(outcome) = outcome else {
+            return;
+        };
+        for observation in outcome.observations {
+            if let Observation::Debug(DebugEvent::SdsReceived { message_id, .. }) = observation {
+                record
+                    .borrow_mut()
+                    .push((client.signer_key(), message_id.to_string()));
+            }
+        }
+    });
+    let raya = harness.client(1).account();
+    let pax = harness.client(PAX).account();
+    let convo_id = harness
+        .client_mut(SARO)
+        .create_group_convo_v3(&[raya, pax.clone()], "", "")
+        .expect("saro create group");
+    harness.process_until_label("Raya and Pax join", |h| {
+        h.client(1).convo_count() == 1 && h.client(PAX).convo_count() == 1
+    });
+    let members = |h: &mut TestHarness<7>| {
+        h.client(SARO)
+            .group_signers(&convo_id)
+            .map_or(0, |s| s.len())
+    };
+
+    harness
+        .client_mut(SARO)
+        .group_remove_participants(&convo_id, &[pax])
+        .expect("saro removes pax");
+    harness.process_until_label("Saro applies the removal", |h| members(h) == 2);
+
+    // One message at each epoch from R to R + 4, with an add between each.
+    let mut sent = Vec::new();
+    for joiner in 3..=7 {
+        let id = harness
+            .client_mut(SARO)
+            .send_content(&convo_id, format!("m{joiner}").as_bytes())
+            .expect("saro send");
+        harness.process(Duration::from_secs(1));
+        sent.push(id.to_string());
+        if joiner == 7 {
+            break;
+        }
+        let account = harness.client(joiner).account();
+        harness
+            .client_mut(SARO)
+            .group_add_participants(&convo_id, &[account])
+            .expect("saro adds");
+        harness.process_until_label("Saro applies the add", |h| members(h) == joiner);
+    }
+
+    let pax_key = harness.client(PAX).signer_key();
+    let opened = opened.borrow();
+    let readable: Vec<bool> = sent
+        .iter()
+        .map(|id| {
+            opened
+                .iter()
+                .any(|(signer, opened)| *signer == pax_key && opened == id)
+        })
+        .collect();
+    assert_eq!(readable, [true, true, true, true, false]);
 }
