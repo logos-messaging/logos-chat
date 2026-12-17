@@ -303,7 +303,7 @@ impl SdsChannel {
 
     /// `message` with junk for content, its header opened and resealed under our key.
     #[cfg(feature = "test-support")]
-    pub(super) fn reseal_with_junk(
+    pub(super) fn forge_content(
         &self,
         message: EncryptedSdsMessage,
     ) -> Result<crate::AddressedEnvelope, ChatError> {

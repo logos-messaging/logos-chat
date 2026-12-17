@@ -166,8 +166,8 @@ fn groupv3_member_junk_under_a_real_message_id_does_not_replace_the_message() {
     harness.raya().drop_pending_payloads();
     let junk = harness
         .pax()
-        .group_reseal_with_junk(&convo_id, &sent)
-        .expect("pax reseals");
+        .group_forge_content(&convo_id, &sent)
+        .expect("pax forges the content");
     wire.publish(junk).expect("publish junk");
 
     // Saro resends after 60 s, unless Raya acknowledged the junk.

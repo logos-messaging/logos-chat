@@ -578,10 +578,10 @@ where
     }
 
     #[cfg(feature = "test-support")]
-    fn reseal_with_junk(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+    fn forge_content(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
         let envelope = crate::proto::EnvelopeV1::decode(data).map_err(ChatError::generic)?;
         let message = EncryptedSdsMessage::decode(envelope.payload.as_ref())?;
-        self.channel.reseal_with_junk(message)
+        self.channel.forge_content(message)
     }
 }
 
