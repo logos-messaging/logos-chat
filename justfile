@@ -58,6 +58,10 @@ smoketest name="ci-test":
 
 ci: check smoketest
 
+# Build the library guide and API reference; open target/doc/logos_chat/index.html
+docs:
+    cargo doc --no-deps -p logos-chat -p logos-generic-chat -p libchat -p crypto -p account -p account-log -p components -p embedded-logos-delivery -p chat-sqlite -p message-types -p message-store
+
 # Load local just file after so it overwrites repo defined commands
 # Use [Default] to set the default command in local file
 import? 'justfile.local'

@@ -1,3 +1,5 @@
+#![doc = include_str!("../../../docs/guide.md")]
+
 mod logos;
 
 pub use logos::{
