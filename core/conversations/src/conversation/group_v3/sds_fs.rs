@@ -18,6 +18,9 @@
 //!   commit that removed it.
 //! - A header whose epoch key was dropped can no longer be read, so a far-behind peer's resend
 //!   is not repaired.
+//! - The keys in a Welcome are only as forward-secret as the KeyPackage it is encrypted to.
+//!   Whoever later learns a last-resort KeyPackage's init key reads them, as it reads the
+//!   Welcome's group secrets.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -46,6 +49,9 @@ const EXPORTER_LABEL: &str = "logos-chat sds reliability key v1";
 const AAD_LABEL: &[u8] = b"sds-hdr-v1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
+
+/// The longest joiner extension: the first epoch as a varint, then `LAG + 1` length-prefixed keys.
+const MAX_JOINER_KEYS_LEN: usize = (1 + 10) + (LAG as usize + 1) * (1 + 1 + KEY_LEN);
 
 type Key = Zeroizing<[u8; KEY_LEN]>;
 
@@ -130,6 +136,9 @@ impl WelcomeKeys {
         let carried = extensions
             .unknown(SDS_KEYS_EXTENSION_TYPE)
             .ok_or(ReliabilityKeyError::Missing)?;
+        if carried.0.len() > MAX_JOINER_KEYS_LEN {
+            return Err(ReliabilityKeyError::Malformed);
+        }
         let carried =
             JoinerKeys::decode(carried.0.as_slice()).map_err(|_| ReliabilityKeyError::Malformed)?;
         // The joiner derives the key LAG epochs ahead, so a Welcome near the last epoch is junk.
@@ -461,6 +470,28 @@ mod tests {
         assert_eq!(carried.keys, expected);
         let shown = format!("{carried:?}");
         assert!(!shown.contains(&format!("{:?}", expected[0])), "{shown}");
+    }
+
+    #[test]
+    fn an_oversized_joiner_extension_is_refused_before_decoding() {
+        let largest = JoinerKeys {
+            first_epoch: u64::MAX,
+            keys: vec![vec![0; KEY_LEN]; LAG as usize + 1],
+        };
+        assert_eq!(largest.encoded_len(), MAX_JOINER_KEYS_LEN);
+
+        let mut padded = keys_at(10, 9..=14).joiner_extension(10).unwrap();
+        let Extension::Unknown(_, UnknownExtension(bytes)) = &mut padded else {
+            panic!("not an unknown extension");
+        };
+        // An unknown field, which a decoder skips: tag 15, length-delimited, 1000 bytes.
+        bytes.extend([0x7a, 0xe8, 0x07]);
+        bytes.extend([0; 1000]);
+        let extensions = Extensions::single(padded).unwrap();
+        assert!(matches!(
+            WelcomeKeys::from_group_info(&extensions, 11),
+            Err(ReliabilityKeyError::Malformed)
+        ));
     }
 
     #[test]
