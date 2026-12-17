@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{ConversationId, MessageId, SyncState};
+use crate::conversation::{ConversationId, ConvoStatus, MessageId};
 use crate::identity::{AuthenticatedSigner, SignerKey};
 use crate::types::DeliveryMsgId;
 
@@ -34,8 +34,8 @@ pub enum Observation {
     /// At least one other signer has received this message.
     Delivered(MessageId),
     Debug(DebugEvent),
-    /// The group's [`SyncState`] changed, e.g. a fork was detected or cleared.
-    SyncChanged(SyncState),
+    /// The conversation's [`ConvoStatus`] changed, e.g. a fork was detected or cleared.
+    StatusChanged(ConvoStatus),
     /// A re-add we asked for landed: we hold the group again, on the branch
     /// that answered.
     Rejoined,
