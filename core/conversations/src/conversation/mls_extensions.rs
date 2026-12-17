@@ -13,6 +13,10 @@ use crate::types::ConvoMetadata;
 /// range (0xF000–0xFFFF) reserved by RFC 9420 for non-registered extensions.
 pub const GROUP_METADATA_EXTENSION_TYPE: u16 = 0xFF01;
 
+/// GroupInfo extension carrying the SDS reliability keys a GroupV3 joiner cannot derive. Private
+/// use, like [`GROUP_METADATA_EXTENSION_TYPE`].
+pub const SDS_KEYS_EXTENSION_TYPE: u16 = 0xFF02;
+
 pub fn capabilities_with_group_metadata() -> Capabilities {
     Capabilities::new(
         None, // default protocol versions

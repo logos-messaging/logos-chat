@@ -341,12 +341,15 @@ impl GroupV3Convo {
         stale: LeafNodeIndex,
         key_packages: Vec<KeyPackage>,
     ) -> Result<(), ChatError> {
+        let joiner_keys = self.channel.joiner_keys_extension(&self.mls_group)?;
         let bundle = self
             .mls_group
             .commit_builder()
             .propose_removals([stale])
             .propose_adds(key_packages.iter().cloned())
             .load_psks(cx.mls_provider.storage())
+            .map_err(ChatError::generic)?
+            .create_group_info_with_extensions([joiner_keys])
             .map_err(ChatError::generic)?
             .build(
                 cx.mls_provider.rand(),
@@ -571,63 +574,15 @@ mod tests {
 
     /// Real groups, so the commit is read as a receiver reads it.
     mod readded {
-        use openmls::credentials::{BasicCredential, CredentialWithKey};
         use openmls::framing::{
             MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProcessedMessageContent,
         };
         use openmls::prelude::StagedWelcome;
         use openmls::prelude::tls_codec::Deserialize as _;
-        use openmls_traits::signatures::{Signer, SignerError};
-        use openmls_traits::types::SignatureScheme;
 
         use super::*;
-        use crate::conversation::group_v3::external::tests::{leaf_key, provider};
-        use crate::conversation::mls_extensions::capabilities_with_group_metadata;
+        use crate::conversation::group_v3::external::tests::Member;
         use crate::conversation::mls_groups::{group_create_config, group_join_config};
-        use crate::inbox_v2::{CIPHER_SUITE, MlsEphemeralPqProvider};
-
-        struct Member {
-            p: MlsEphemeralPqProvider,
-            private: Vec<u8>,
-            public: Vec<u8>,
-        }
-
-        impl Signer for Member {
-            fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-                self.p
-                    .crypto()
-                    .sign(SignatureScheme::ED25519, payload, &self.private)
-                    .map_err(|_| SignerError::SigningError)
-            }
-
-            fn signature_scheme(&self) -> SignatureScheme {
-                SignatureScheme::ED25519
-            }
-        }
-
-        impl Member {
-            fn new() -> Self {
-                let p = provider();
-                let (private, public) = leaf_key(&p);
-                Self { p, private, public }
-            }
-
-            fn credential(&self) -> CredentialWithKey {
-                CredentialWithKey {
-                    credential: BasicCredential::new(self.public.clone()).into(),
-                    signature_key: self.public.clone().into(),
-                }
-            }
-
-            fn key_package(&self) -> KeyPackage {
-                KeyPackage::builder()
-                    .leaf_node_capabilities(capabilities_with_group_metadata())
-                    .build(CIPHER_SUITE, &self.p, self, self.credential())
-                    .expect("key package")
-                    .key_package()
-                    .clone()
-            }
-        }
 
         fn parse(msg: MlsMessageOut) -> MlsMessageBodyIn {
             let bytes = msg.to_bytes().expect("serialize");
