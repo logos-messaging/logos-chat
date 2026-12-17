@@ -6,61 +6,49 @@ use openmls::{
 
 use crate::{
     ChatError, ExternalServices, Signer,
-    conversation::{
-        ConvoBase,
-        mls_extensions::{
-            ConvoMetaInfo, GROUP_METADATA_EXTENSION_TYPE, capabilities_with_group_metadata,
-        },
+    conversation::mls_extensions::{
+        ConvoMetaInfo, GROUP_METADATA_EXTENSION_TYPE, capabilities_with_group_metadata,
     },
     errors::TypeConversionError,
     service_context::ServiceContext,
 };
 
-pub trait HasMlsConvo {
-    fn mls_group(&self) -> &MlsGroup;
+pub(crate) fn signers(group: &MlsGroup) -> Result<Vec<crate::Signer>, ChatError> {
+    let signers: Result<Vec<Signer>, TypeConversionError> =
+        group.members().map(|m| Signer::from_member(&m)).collect();
+
+    Ok(signers?)
 }
 
-impl<T: HasMlsConvo + ?Sized> ConvoBase for T {
-    fn signers(&self) -> Result<Vec<crate::Signer>, ChatError> {
-        let signers: Result<Vec<Signer>, TypeConversionError> = self
-            .mls_group()
-            .members()
-            .map(|m| Signer::from_member(&m))
-            .collect();
+/// The signers added by the group's pending commit. openmls holds a pending commit only for
+/// one this member created and has not merged yet.
+pub(crate) fn pending_signers(group: &MlsGroup) -> Result<Vec<crate::Signer>, super::ChatError> {
+    let Some(commit) = group.pending_commit() else {
+        return Ok(Vec::new());
+    };
+    let signers: Result<Vec<Signer>, TypeConversionError> = commit
+        .add_proposals()
+        .map(|add| Signer::from_leaf_node(add.add_proposal().key_package().leaf_node()))
+        .collect();
 
-        Ok(signers?)
-    }
+    Ok(signers?)
+}
 
-    /// The signers added by the group's pending commit. openmls holds a pending commit only for
-    /// one this member created and has not merged yet.
-    fn pending_signers(&self) -> Result<Vec<crate::Signer>, super::ChatError> {
-        let Some(commit) = self.mls_group().pending_commit() else {
-            return Ok(Vec::new());
+pub(crate) fn can_send(group: &MlsGroup) -> bool {
+    group.is_active()
+}
+
+pub(crate) fn metadata(group: &MlsGroup) -> Option<crate::ConvoMetadata> {
+    let res = group.extensions().iter().find_map(|ext| {
+        if let Extension::Unknown(ext_type, UnknownExtension(bytes)) = ext
+            && *ext_type == GROUP_METADATA_EXTENSION_TYPE
+        {
+            return ConvoMetaInfo::from_extension_bytes(bytes).ok();
         };
-        let signers: Result<Vec<Signer>, TypeConversionError> = commit
-            .add_proposals()
-            .map(|add| Signer::from_leaf_node(add.add_proposal().key_package().leaf_node()))
-            .collect();
+        None
+    });
 
-        Ok(signers?)
-    }
-
-    fn can_send(&self) -> bool {
-        self.mls_group().is_active()
-    }
-
-    fn metadata(&self) -> Option<crate::ConvoMetadata> {
-        let res = self.mls_group().extensions().iter().find_map(|ext| {
-            if let Extension::Unknown(ext_type, UnknownExtension(bytes)) = ext
-                && *ext_type == GROUP_METADATA_EXTENSION_TYPE
-            {
-                return ConvoMetaInfo::from_extension_bytes(bytes).ok();
-            };
-            None
-        });
-
-        res.map(Into::into)
-    }
+    res.map(Into::into)
 }
 
 // A message stays readable until one this many newer from its sender is
