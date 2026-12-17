@@ -42,6 +42,10 @@ pub fn get_migrations() -> Vec<(&'static str, &'static str)> {
             "009_installation",
             include_str!("migrations/009_installation.sql"),
         ),
+        (
+            "010_conversation_type_names",
+            include_str!("migrations/010_conversation_type_names.sql"),
+        ),
     ]
 }
 

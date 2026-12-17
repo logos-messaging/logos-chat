@@ -34,8 +34,8 @@ pub enum StorageError {
 /// A key and the value stored under it.
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
-/// The name an owner files its state under: a conversation kind such as GroupV1, or InboxV2 for
-/// the key packages it mints. The substrate stores the name and never reads it.
+/// The name an owner files its state under: a conversation type's name such as GroupV1, or
+/// InboxV2 for the key packages it mints. The substrate stores the name and never reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Namespace(&'static str);
 
@@ -50,7 +50,7 @@ impl Namespace {
 }
 
 /// Where a value lives: the namespace of its owner, and the instance of that owner the value
-/// belongs to, the conversation for a conversation kind.
+/// belongs to, the conversation for a conversation type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Scope<'a> {
     pub ns: Namespace,
@@ -90,33 +90,10 @@ pub trait KvTx {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConversationKind {
-    Unknown(String),
-    GroupV1,
-}
-
-impl ConversationKind {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Unknown(value) => value.as_str(),
-            Self::GroupV1 => "group_v1",
-        }
-    }
-}
-
-impl From<&str> for ConversationKind {
-    fn from(value: &str) -> Self {
-        match value {
-            "group_v1" => Self::GroupV1,
-            other => Self::Unknown(other.to_string()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationMeta {
     pub local_convo_id: String,
-    pub kind: ConversationKind,
+    /// The name of the conversation's type, such as `GroupV1`.
+    pub convo_type: String,
 }
 
 pub trait ConversationStore {

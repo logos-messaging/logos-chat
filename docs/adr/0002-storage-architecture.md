@@ -6,7 +6,7 @@
 | Issue | https://github.com/logos-messaging/libchat/issues/112 |
 | Discussion | https://github.com/logos-messaging/libchat/discussions/218 |
 | Date | 2026-08-25 |
-| Last revised | 2026-09-15 |
+| Last revised | 2026-12-07 |
 
 ## Context and Problem
 
@@ -84,26 +84,25 @@ flowchart TB
     }
     ```
 
-2. **A namespace is the conversation kind that owns the state, as a closed enum in the store contract:** `ConversationKind::{GroupV1, DirectV1, GroupV2}`, gaining a variant when a conversation type ships; the substrate stores it as an opaque `Namespace` name and never enumerates it. Uniqueness becomes a property of the type rather than a convention, kind names already carry their version, and retiring one is `delete_namespace`. A conversation's record carries the same kind, so one enum both lists a conversation and files its state; InboxV2 keeps its key packages outside any conversation and files them under a namespace of its own.
+2. **A namespace is the name of the conversation type that owns the state.** Each type names itself with a constant, `TYPE_NAME`, such as `"GroupV1"`. `Typed::type_name` returns it. The substrate stores the name as an opaque `Namespace` and never reads it. Each name carries its version. Retiring a type is one `delete_namespace` call. A conversation's record stores the same name, as a string. Core turns a stored name back into its type in one place. Neither store contract lists the conversation types, so a new type changes neither. Two types must not share a name: they would share a namespace, and retiring one would drop the other's state. InboxV2 keeps its key packages outside any conversation and files them under a namespace of its own.
 
 3. **A conversation addresses storage through a `ScopedKvStore` handed to it, never through the substrate.** A `ScopedKvStore` is the key verbs with one scope already bound (`tx.scope(ns, convo_id)` builds it), so a type composes whatever key layout it wants inside its scope and can name neither another protocol's state nor a sibling conversation's. Scopes are per operation: the entry point opens the transaction, the scope over it is built wherever the conversation's identity is already known, and a conversation receives a fresh one per call, so a write outside the open unit is unrepresentable. `ServiceContext` does not carry the substrate; another type's state is reachable only through a typed handle to it, such as `KeyPackages`.
 
     ```rust
-    // core.rs, build_convo: the one site that turns the kind a record names into its conversation type
-    let kv = tx.scope(kind, convo_id);
-    let convo = match kind {
-        ConversationKind::GroupV1 => {
+    // core.rs, build_convo: the one site that loads a record as the conversation type it names
+    let convo = match record.convo_type.as_str() {
+        GroupV1Convo::TYPE_NAME => {
+            let kv = tx.scope(Namespace::new(GroupV1Convo::TYPE_NAME), convo_id);
             ConvoTypeOwned::Group(Box::new(GroupV1Convo::load(cx, kv, convo_id.to_string())?))
         }
-        ConversationKind::DirectV1 => {
+        DirectV1Convo::TYPE_NAME => {
+            let kv = tx.scope(Namespace::new(DirectV1Convo::TYPE_NAME), convo_id);
             ConvoTypeOwned::Direct(Box::new(DirectV1Convo::load(cx, kv, convo_id.to_string())?))
         }
-        // GroupV2 state is durable, but de-mls offers no way to resume a conversation from it yet
-        ConversationKind::GroupV2 => {
-            return Err(ChatError::UnsupportedConvoType(kind.as_str().into()));
-        }
+        // GroupV2 and unknown types. de-mls cannot yet resume a GroupV2 conversation from its state.
+        other => return Err(ChatError::UnsupportedConvoType(other.into())),
     };
-    Ok(ScopedConvo { kind, convo })
+    Ok(convo)
 
     // conversation/group_v1.rs, load: the type shapes every key inside its own scope
     let group_id = Self::group_id_for(&convo_id)?;
@@ -144,7 +143,7 @@ flowchart TB
     let tx = KvTransaction::begin(&self.store)?;
     let outcome = operation(&mut self.services, &tx); // writes land in tx, published frames are held
     Self::commit(&mut self.services, tx, outcome)?;   // commits, or drops the writes and the frames together
-    self.record(kind, &convo_id)?;                    // a new conversation's record, after the commit
+    self.record(type_name, &convo_id)?;               // a new conversation's record, after the commit
     self.publish()?;                                  // only now does a frame reach the wire
     ```
 
@@ -154,7 +153,7 @@ flowchart TB
 
 ## Consequences
 
-Shipping a conversation type is a namespace variant plus the type's own storage module, all inside libchat. The price is that type-owned state is opaque to the store: listing is scan-and-decode, inspection sees blobs, and schema discipline moves into serialization conventions. What a store does see is the address, so it can index or partition by conversation without knowing what a single key means.
+Shipping a conversation type takes a name constant, an arm in core's `build_convo`, and the type's own storage module, all inside libchat. The price is that type-owned state is opaque to the store: listing is scan-and-decode, inspection sees blobs, and schema discipline moves into serialization conventions. What a store does see is the address, so it can index or partition by conversation without knowing what a single key means.
 
 `ConversationStore` changes remain breaking for stores, and that is the bet: types keep arriving, while a conversation list is close to complete. If the bet proves wrong, folding the list into a namespace converges this design onto a pure substrate.
 

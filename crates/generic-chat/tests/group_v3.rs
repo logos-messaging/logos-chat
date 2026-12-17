@@ -15,10 +15,9 @@ use integration_tests_core::AcceptAllAuth;
 use libchat::test_support::group_v3_wire;
 use logos_account::AccountAddr;
 use logos_generic_chat::{
-    AddressedEnvelope, ChatClient, ChatClientBuilder, ConversationClass, DeliveryInfo,
+    AddressedEnvelope, ChatClient, ChatClientBuilder, ConversationClass, ConvoStatus, DeliveryInfo,
     DeliveryMsgId, DeliveryReport, DeliveryService, Event, GroupMetadata, InProcessDelivery,
-    InboundPayload, MessageBus, PendingInstallation, PublishReceipt, PublishedId, SyncState,
-    Transport,
+    InboundPayload, MessageBus, PendingInstallation, PublishReceipt, PublishedId, Transport,
 };
 
 type TestClient<T = InProcessDelivery> =
@@ -496,22 +495,21 @@ fn a_forked_member_hears_of_the_fork_and_rejoins() {
     for events in [&*stray_events, &*stayer_events] {
         wait_for_event(
             events,
-            "GroupSyncChanged(Forked)",
+            "ConversationStatusChanged(NeedsRepair)",
             Duration::from_secs(10),
             |e| match e {
-                Event::GroupSyncChanged { convo_id: c, state }
-                    if **c == *convo_id && matches!(state, SyncState::Forked { .. }) =>
-                {
-                    Some(())
-                }
+                Event::ConversationStatusChanged {
+                    convo_id: c,
+                    status,
+                } if **c == *convo_id && *status == ConvoStatus::NeedsRepair => Some(()),
                 _ => None,
             },
         );
     }
-    assert!(matches!(
-        stray.group_sync_state(&convo_id).unwrap(),
-        SyncState::Forked { .. }
-    ));
+    assert_eq!(
+        stray.conversation_status(&convo_id).unwrap(),
+        ConvoStatus::NeedsRepair
+    );
 
     assert_eq!(
         stray.request_readd(&convo_id).unwrap(),
@@ -531,12 +529,13 @@ fn a_forked_member_hears_of_the_fork_and_rejoins() {
     // Its fork clears for the member who stayed, once the stray signs its branch.
     wait_for_event(
         stayer_events,
-        "GroupSyncChanged(Synced)",
+        "ConversationStatusChanged(Healthy)",
         Duration::from_secs(10),
         |e| match e {
-            Event::GroupSyncChanged { convo_id: c, state } if **c == *convo_id => {
-                (*state == SyncState::Synced).then_some(())
-            }
+            Event::ConversationStatusChanged {
+                convo_id: c,
+                status,
+            } if **c == *convo_id => (*status == ConvoStatus::Healthy).then_some(()),
             _ => None,
         },
     );
@@ -570,10 +569,10 @@ fn a_member_in_sync_is_not_readded() {
     wait_for_message(&raya_events, b"hello");
 
     assert_eq!(raya.request_readd(&convo_id).unwrap(), 0);
-    assert!(!matches!(
-        raya.group_sync_state(&convo_id).unwrap(),
-        SyncState::Forked { .. }
-    ));
+    assert_ne!(
+        raya.conversation_status(&convo_id).unwrap(),
+        ConvoStatus::NeedsRepair
+    );
 }
 
 /// [`InProcessDelivery`] that loses every GroupV3 commit it publishes while
