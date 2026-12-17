@@ -27,6 +27,18 @@ impl EncryptedSdsMessage {
         })
     }
 
+    /// `record`'s content under a header sealed earlier, for a resend to keep that seal.
+    pub fn with_sealed_header(sealed_header: Bytes, record: SDSRecord) -> Self {
+        Self {
+            encrypted_sds_header: sealed_header,
+            payload: record.content.unwrap_or_default().into(),
+        }
+    }
+
+    pub fn sealed_header(&self) -> Bytes {
+        self.encrypted_sds_header.clone()
+    }
+
     /// Opens the header with any reliability key we hold.
     pub fn open(self, keys: &ReliabilityKeys) -> Result<SDSRecord, HeaderError> {
         let header = keys.open(&self.encrypted_sds_header, &self.payload)?;

@@ -366,7 +366,7 @@ fn derive_key(
     Ok(Zeroizing::new(key))
 }
 
-/// Our encoding of the SDS-FS LIP's `HeaderAAD`, which the LIP leaves open:
+/// The SDS-FS LIP's `HeaderAAD`:
 /// `uint8(len(label)) || label || uint64_be(epoch) || HASH(payload)`.
 fn header_aad(epoch: u64, payload: &[u8]) -> Vec<u8> {
     header_aad_from_hash(

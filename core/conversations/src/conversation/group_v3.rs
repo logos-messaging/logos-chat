@@ -63,7 +63,7 @@ use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
-use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
+use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
@@ -150,6 +150,18 @@ impl GroupV3Convo {
         let join =
             StagedWelcome::build_from_welcome(&cx.mls_provider, &group_join_config(), welcome)
                 .map_err(ChatError::generic)?;
+        // A longer one would make every sealed header too big to send.
+        let group_id_len = join
+            .processed_welcome()
+            .unverified_group_info()
+            .group_id()
+            .as_slice()
+            .len();
+        if group_id_len > MAX_GROUP_ID_LEN {
+            return Err(ChatError::generic(format!(
+                "group id of {group_id_len} bytes, longer than {MAX_GROUP_ID_LEN}"
+            )));
+        }
         // Read before `build` consumes the builder, and trusted once it has verified the GroupInfo.
         let group_info = join
             .processed_welcome()
@@ -563,6 +575,13 @@ where
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
         GroupV3Convo::force_readd(self, cx, signer)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn reseal_with_junk(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+        let envelope = crate::proto::EnvelopeV1::decode(data).map_err(ChatError::generic)?;
+        let message = EncryptedSdsMessage::decode(envelope.payload.as_ref())?;
+        self.channel.reseal_with_junk(message)
     }
 }
 

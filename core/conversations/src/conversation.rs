@@ -158,6 +158,16 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
         ))
     }
 
+    /// The message in the envelope `data` with junk for content, its header opened and resealed
+    /// under our key, as a member who saw it could send.
+    #[cfg(feature = "test-support")]
+    fn reseal_with_junk(&self, _data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Reseal".into(),
+        ))
+    }
+
     /// Remove and add `signer` in one commit, unasked, as an attacker could.
     #[cfg(feature = "test-support")]
     fn force_readd(
