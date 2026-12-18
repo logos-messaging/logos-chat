@@ -150,32 +150,24 @@ impl GroupV3Convo {
         let join =
             StagedWelcome::build_from_welcome(&cx.mls_provider, &group_join_config(), welcome)
                 .map_err(ChatError::generic)?;
+        // Read before `build` consumes the builder. Unverified until `build` succeeds, and
+        // `for_joiner` checks the epoch against the built group.
+        let group_info = join.processed_welcome().unverified_group_info();
         // A longer one would make every encrypted header too big to send.
-        let group_id_len = join
-            .processed_welcome()
-            .unverified_group_info()
-            .group_id()
-            .as_slice()
-            .len();
+        let group_id_len = group_info.group_id().as_slice().len();
         if group_id_len > MAX_GROUP_ID_LEN {
             return Err(ChatError::generic(format!(
                 "group id of {group_id_len} bytes, longer than {MAX_GROUP_ID_LEN}"
             )));
         }
-        // Read before `build` consumes the builder, and trusted once it has verified the GroupInfo.
-        let group_info = join
-            .processed_welcome()
-            .unverified_group_info()
-            .extensions()
-            .clone();
+        let carried =
+            WelcomeKeys::from_group_info(group_info.extensions(), group_info.epoch().as_u64())
+                .map_err(ChatError::generic)?;
         let staged = join
             .replace_old_group()
             .build()
             .map_err(ChatError::generic)?;
         let held = held_group_to_replace(cx, &staged)?;
-        let carried =
-            WelcomeKeys::from_group_info(&group_info, staged.group_context().epoch().as_u64())
-                .map_err(ChatError::generic)?;
         let mls_group = staged
             .into_group(&cx.mls_provider)
             .map_err(ChatError::generic)?;
@@ -282,6 +274,8 @@ impl GroupV3Convo {
             .map_err(ChatError::generic)?
             .create_group_info_with_extensions([joiner_keys])
             .map_err(ChatError::generic)?
+            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
+            .create_group_info(false)
             .build(
                 cx.mls_provider.rand(),
                 cx.mls_provider.crypto(),

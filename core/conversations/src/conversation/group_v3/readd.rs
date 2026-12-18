@@ -351,6 +351,8 @@ impl GroupV3Convo {
             .map_err(ChatError::generic)?
             .create_group_info_with_extensions([joiner_keys])
             .map_err(ChatError::generic)?
+            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
+            .create_group_info(false)
             .build(
                 cx.mls_provider.rand(),
                 cx.mls_provider.crypto(),
