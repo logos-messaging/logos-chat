@@ -203,6 +203,38 @@ fn groupv3_members_added_later_receive_the_next_message() {
     });
 }
 
+/// A second add while the first awaits finalization is refused, so it cannot replace the first.
+#[test]
+fn groupv3_add_while_a_commit_is_pending_is_refused() {
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+
+    let (pax, mira) = (harness.pax().account(), harness.mira().account());
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+    assert!(
+        harness
+            .saro()
+            .group_add_participants(&convo_id, &[mira])
+            .is_err()
+    );
+
+    harness.process_until_label("Pax join", |h| {
+        h.pax().convo_count() == 1 && h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+    assert_eq!(
+        harness
+            .saro()
+            .group_signers(&convo_id)
+            .expect("saro signers")
+            .len(),
+        3
+    );
+    assert_eq!(harness.mira().convo_count(), 0);
+}
+
 #[test]
 fn groupv3_resend_heals_a_lost_commit() {
     let mut harness = TestHarness::<4>::new(|_, _| {});
@@ -562,6 +594,13 @@ fn groupv3_removed_member() {
 
     assert!(!harness.pax().can_send(&convo_id));
     assert!(!harness.pax().check(&convo_id, M));
+    let mira = harness.mira().account();
+    assert!(
+        harness
+            .pax()
+            .group_add_participants(&convo_id, &[mira])
+            .is_err()
+    );
 }
 
 /// Saro adds a member and finalizes the add alone. Raya missed it and makes her own add. Then she
