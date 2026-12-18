@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use openmls::group::MlsGroup;
 use sds::{Channel, Config, Event, SDSRecord, StartPoint};
 use tracing::warn;
 
@@ -12,6 +13,7 @@ use crate::{
 };
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
+use super::sds_fs::ReliabilityKeys;
 use super::{GroupV3Convo, debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -20,6 +22,7 @@ pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) struct SdsChannel {
     channel: Channel,
     convo_id: ConversationId,
+    keys: ReliabilityKeys,
 }
 
 /// What a receive or a tick changed, for GroupV3 to act on.
@@ -37,6 +40,7 @@ impl SdsChannel {
         cx: &ServiceContext<S>,
         convo_id: &str,
         start: Option<StartPoint>,
+        keys: ReliabilityKeys,
     ) -> Result<Self, ChatError> {
         // The signer, not the account: two installations of one account would drop each other's
         // messages as their own.
@@ -46,7 +50,29 @@ impl SdsChannel {
         Ok(Self {
             channel: Channel::new(config).map_err(ChatError::generic)?,
             convo_id: convo_id.to_owned(),
+            keys,
         })
+    }
+
+    /// Moves the reliability keys to `group`'s epoch. Call once per merged commit.
+    pub(super) fn advance_keys<S: ExternalServices>(
+        &mut self,
+        cx: &ServiceContext<S>,
+        group: &MlsGroup,
+    ) {
+        if let Err(e) = self.keys.advance(group, &cx.mls_provider) {
+            warn!(convo = %self.convo_id, error = %e, "failed to advance the sds reliability keys");
+        }
+    }
+
+    /// The GroupInfo extension a Welcome into `group`'s next epoch carries.
+    pub(super) fn joiner_keys_extension(
+        &self,
+        group: &MlsGroup,
+    ) -> Result<openmls::extensions::Extension, ChatError> {
+        self.keys
+            .joiner_extension(group.epoch().as_u64())
+            .map_err(ChatError::generic)
     }
 
     /// Logs `packet` and publishes it, and returns its place in the channel. An error means SDS

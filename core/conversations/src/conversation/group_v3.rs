@@ -18,6 +18,7 @@ pub mod inspect;
 mod payloads;
 mod readd;
 mod sds_channel;
+mod sds_fs;
 mod sealed;
 mod send;
 mod sync_state;
@@ -63,6 +64,7 @@ use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
 use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
+use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
 
@@ -145,18 +147,27 @@ impl GroupV3Convo {
         welcome: Welcome,
         start: StartPoint,
     ) -> Result<(Self, bool), ChatError> {
-        let staged =
+        let join =
             StagedWelcome::build_from_welcome(&cx.mls_provider, &group_join_config(), welcome)
-                .map_err(ChatError::generic)?
-                .replace_old_group()
-                .build()
                 .map_err(ChatError::generic)?;
+        // Read before `build` consumes the builder. Unverified until `build` succeeds, and
+        // `for_joiner` checks the epoch against the built group.
+        let group_info = join.processed_welcome().unverified_group_info();
+        let carried =
+            WelcomeKeys::from_group_info(group_info.extensions(), group_info.epoch().as_u64())
+                .map_err(ChatError::generic)?;
+        let staged = join
+            .replace_old_group()
+            .build()
+            .map_err(ChatError::generic)?;
         let held = held_group_to_replace(cx, &staged)?;
         let mls_group = staged
             .into_group(&cx.mls_provider)
             .map_err(ChatError::generic)?;
+        let keys = ReliabilityKeys::for_joiner(&mls_group, &cx.mls_provider, carried)
+            .map_err(ChatError::generic)?;
 
-        let mut convo = Self::from_group(cx, mls_group, Some(start))?;
+        let mut convo = Self::from_group(cx, mls_group, Some(start), keys)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);
 
@@ -180,7 +191,9 @@ impl GroupV3Convo {
     ) -> Result<Self, ChatError> {
         // Create MlsGroup
         let mls_group = create_group(cx, name, desc)?;
-        let convo = Self::from_group(cx, mls_group, None)?;
+        let keys =
+            ReliabilityKeys::genesis(&mls_group, &cx.mls_provider).map_err(ChatError::generic)?;
+        let convo = Self::from_group(cx, mls_group, None, keys)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);
 
@@ -244,6 +257,7 @@ impl GroupV3Convo {
                 "cannot add members: not a member of this group",
             ));
         }
+        let joiner_keys = self.channel.joiner_keys_extension(&self.mls_group)?;
         let bundle = self
             .mls_group
             .commit_builder()
@@ -251,6 +265,10 @@ impl GroupV3Convo {
             .force_self_update(true)
             .load_psks(cx.mls_provider.storage())
             .map_err(ChatError::generic)?
+            .create_group_info_with_extensions([joiner_keys])
+            .map_err(ChatError::generic)?
+            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
+            .create_group_info(false)
             .build(
                 cx.mls_provider.rand(),
                 cx.mls_provider.crypto(),
@@ -283,9 +301,10 @@ impl GroupV3Convo {
         cx: &ServiceContext<S>,
         mls_group: MlsGroup,
         start: Option<StartPoint>,
+        keys: ReliabilityKeys,
     ) -> Result<Self, ChatError> {
         let convo_id = hex::encode(mls_group.group_id().as_slice());
-        let channel = SdsChannel::new(cx, &convo_id, start)?;
+        let channel = SdsChannel::new(cx, &convo_id, start, keys)?;
         Ok(Self {
             epoch_data: EpochData::from_group(&mls_group),
             convo_id,
@@ -429,6 +448,7 @@ impl GroupV3Convo {
 impl GroupV3Convo {
     /// Call after merging any commit, ours or a peer's.
     fn enter_epoch<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+        self.channel.advance_keys(cx, &self.mls_group);
         self.sync.enter_epoch();
         self.beacons
             .enter_epoch(cx, &self.mls_group, &self.convo_id);
