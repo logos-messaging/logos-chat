@@ -41,6 +41,8 @@ pub mod hash_size {
         EpochState => U8,
         /// Frame id hash length (256-bit, collision-resistant)
         FrameId => U32,
+        /// Payload hash bound into a sealed SDS header's AAD
+        SdsPayloadHash => U32,
     }
 }
 

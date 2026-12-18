@@ -4,6 +4,7 @@ use std::time::Duration;
 use integration_tests_core::TestHarness;
 use libchat::DeliveryService as _;
 use libchat::test_support::group_v3_wire;
+use libchat::{DebugEvent, DeliveryInfo, DeliveryMsgId, Observation, PayloadOutcome};
 use tracing::info;
 
 #[test]
@@ -138,6 +139,156 @@ fn groupv3_junk_under_a_real_message_id_does_not_replace_the_message() {
     });
 }
 
+/// Pax, a member, re-encrypts junk under Saro's real header. Raya must drop it on the message id
+/// and still get Saro's message, once.
+#[test]
+fn groupv3_member_junk_under_a_real_message_id_does_not_replace_the_message() {
+    let mut harness = TestHarness::<3>::new(|_, _| {});
+    let members = [harness.raya().account(), harness.pax().account()];
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v3(&members, "", "")
+        .expect("saro create group");
+    harness.process_until_label("Raya and Pax join", |h| {
+        h.raya().convo_count() == 1 && h.pax().convo_count() == 1
+    });
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send");
+    let (sent, _) = wire.poll().expect("saro's message");
+
+    // Raya gets the junk first.
+    harness.raya().drop_pending_payloads();
+    let junk = harness
+        .pax()
+        .group_forge_content(&convo_id, &sent)
+        .expect("pax forges the content");
+    wire.publish(junk).expect("publish junk");
+
+    // Saro resends after 60 s, unless Raya acknowledged the junk.
+    harness.process(Duration::from_secs(61));
+    harness.process_until_label("raya gets the message", |h| {
+        h.raya().check(&convo_id, b"hi")
+    });
+    harness.process(Duration::from_secs(61));
+    let received = harness
+        .raya()
+        .received_messages()
+        .iter()
+        .filter(|m| m.contents.as_slice() == b"hi" || m.contents.as_slice() == b"junk")
+        .count();
+    assert_eq!(received, 1, "raya gets saro's message once, and no junk");
+}
+
+/// Saro, alone in the group, sends a message nobody acknowledges, then adds Raya and Pax. Its
+/// resends keep the header encrypted under the key of the epoch it was sent in, so Pax, who joins
+/// two epochs later, cannot decrypt it.
+#[test]
+fn groupv3_a_resend_keeps_the_key_of_the_epoch_it_was_sent_in() {
+    const PAX: usize = 2;
+    let opened = OpenedHeaders::default();
+    let record = opened.clone();
+    let mut harness = TestHarness::<3>::new(move |client, outcome| {
+        let PayloadOutcome::Convo(outcome) = outcome else {
+            return;
+        };
+        for observation in outcome.observations {
+            if let Observation::Debug(DebugEvent::SdsReceived { message_id, .. }) = observation {
+                record
+                    .borrow_mut()
+                    .push((client.signer_key(), message_id.to_string()));
+            }
+        }
+    });
+    // Saro starts alone, so nobody acknowledges its message.
+    let convo_id = harness
+        .saro()
+        .create_group_convo_v3(&[], "", "")
+        .expect("saro create group");
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    let hi = harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send")
+        .to_string();
+    let (sent, _) = wire.poll().expect("saro's message");
+
+    for (joiner, members) in [(1, 2), (PAX, 3)] {
+        let account = harness.client(joiner).account();
+        harness
+            .saro()
+            .group_add_participants(&convo_id, &[account])
+            .expect("saro adds");
+        harness.process_until_label("the joiner joins", |h| h.client(joiner).convo_count() == 1);
+        harness.process_until_label("saro applies the add", |h| {
+            h.saro().group_signers(&convo_id).map_or(0, |s| s.len()) == members
+        });
+    }
+    // Only resends after Pax joined count. One step at a time, so each resend is delivered.
+    while wire.poll().is_some() {}
+    for _ in 0..130 {
+        harness.process(Duration::from_secs(1));
+    }
+
+    let mut copies = 0;
+    while let Some((data, _)) = wire.poll() {
+        copies += usize::from(data == sent);
+    }
+    assert!(
+        copies >= 1,
+        "saro resent the message as first sent after pax joined"
+    );
+    let pax = harness.client(PAX).signer_key();
+    assert!(
+        !opened
+            .borrow()
+            .iter()
+            .any(|(who, id)| *who == pax && *id == hi),
+        "pax decrypted a header encrypted before it joined"
+    );
+}
+
+/// Raya's delivery service names Saro's message with an 8 KiB id. Raya must not copy it into her
+/// own headers, or none of her later messages would encrypt.
+#[test]
+fn groupv3_an_oversized_delivery_id_does_not_stop_later_sends() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send");
+    let (sent, _) = wire.poll().expect("saro's message");
+    harness.raya().drop_pending_payloads();
+    let long_id = DeliveryInfo {
+        delivery_msg_id: DeliveryMsgId::from(vec![7; 8 * 1024]),
+    };
+    harness
+        .raya()
+        .handle_payload(&sent, Some(&long_id))
+        .expect("raya takes saro's message");
+
+    harness
+        .raya()
+        .send_content(&convo_id, b"reply")
+        .expect("raya still sends");
+    harness.process_until_label("saro gets the reply", |h| {
+        h.saro().check(&convo_id, b"reply")
+    });
+}
+
 /// Saro creates a group with Raya and settles until Raya has joined.
 fn create_group_for_adds(harness: &mut TestHarness<4>) -> String {
     let participants = &[harness.raya().account()];
@@ -201,6 +352,38 @@ fn groupv3_members_added_later_receive_the_next_message() {
             && h.mira().check(&convo_id, b"from saro")
             && h.mira().check(&convo_id, b"from raya")
     });
+}
+
+/// A second add while the first awaits finalization is refused, so it cannot replace the first.
+#[test]
+fn groupv3_add_while_a_commit_is_pending_is_refused() {
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+
+    let (pax, mira) = (harness.pax().account(), harness.mira().account());
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+    assert!(
+        harness
+            .saro()
+            .group_add_participants(&convo_id, &[mira])
+            .is_err()
+    );
+
+    harness.process_until_label("Pax join", |h| {
+        h.pax().convo_count() == 1 && h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+    assert_eq!(
+        harness
+            .saro()
+            .group_signers(&convo_id)
+            .expect("saro signers")
+            .len(),
+        3
+    );
+    assert_eq!(harness.mira().convo_count(), 0);
 }
 
 #[test]
@@ -562,6 +745,13 @@ fn groupv3_removed_member() {
 
     assert!(!harness.pax().can_send(&convo_id));
     assert!(!harness.pax().check(&convo_id, M));
+    let mira = harness.mira().account();
+    assert!(
+        harness
+            .pax()
+            .group_add_participants(&convo_id, &[mira])
+            .is_err()
+    );
 }
 
 /// Saro adds a member and finalizes the add alone. Raya missed it and makes her own add. Then she
@@ -616,4 +806,103 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
             .group_signers(&convo_id)
             .expect("raya signers"),
     );
+}
+
+#[test]
+fn groupv3_sds_header_is_encrypted_on_the_wire() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    let message_id = harness
+        .saro()
+        .send_content(&convo_id, b"hi")
+        .expect("saro send");
+    let (sent, _) = wire.poll().expect("saro's message");
+
+    // The SDS header's own fields, as text. The GroupV3 header still carries the raw signer key.
+    let signer = harness.saro().signer_key().to_string();
+    let contains = |needle: &str| sent.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(!contains(&message_id.to_string()), "message id on the wire");
+    assert!(!contains(&signer), "sender id on the wire");
+    harness.process_until_label("raya still reads it", |h| h.raya().check(&convo_id, b"hi"));
+}
+
+/// Every `(signer, message id)` whose SDS header that signer opened.
+type OpenedHeaders = std::rc::Rc<std::cell::RefCell<Vec<(libchat::SignerKey, String)>>>;
+
+/// Pax is removed at epoch R. Keys derive LAG = 4 epochs ahead, so Pax reads the headers of
+/// epochs R to R + 3 and none after.
+#[test]
+fn groupv3_removed_member_stops_reading_headers_lag_epochs_later() {
+    const SARO: usize = 0;
+    const PAX: usize = 2;
+    let opened = OpenedHeaders::default();
+    let record = opened.clone();
+    let mut harness = TestHarness::<7>::new(move |client, outcome| {
+        let PayloadOutcome::Convo(outcome) = outcome else {
+            return;
+        };
+        for observation in outcome.observations {
+            if let Observation::Debug(DebugEvent::SdsReceived { message_id, .. }) = observation {
+                record
+                    .borrow_mut()
+                    .push((client.signer_key(), message_id.to_string()));
+            }
+        }
+    });
+    let raya = harness.client(1).account();
+    let pax = harness.client(PAX).account();
+    let convo_id = harness
+        .client_mut(SARO)
+        .create_group_convo_v3(&[raya, pax.clone()], "", "")
+        .expect("saro create group");
+    harness.process_until_label("Raya and Pax join", |h| {
+        h.client(1).convo_count() == 1 && h.client(PAX).convo_count() == 1
+    });
+    let members = |h: &mut TestHarness<7>| {
+        h.client(SARO)
+            .group_signers(&convo_id)
+            .map_or(0, |s| s.len())
+    };
+
+    harness
+        .client_mut(SARO)
+        .group_remove_participants(&convo_id, &[pax])
+        .expect("saro removes pax");
+    harness.process_until_label("Saro applies the removal", |h| members(h) == 2);
+
+    // One message at each epoch from R to R + 4, with an add between each.
+    let mut sent = Vec::new();
+    for joiner in 3..=7 {
+        let id = harness
+            .client_mut(SARO)
+            .send_content(&convo_id, format!("m{joiner}").as_bytes())
+            .expect("saro send");
+        harness.process(Duration::from_secs(1));
+        sent.push(id.to_string());
+        if joiner == 7 {
+            break;
+        }
+        let account = harness.client(joiner).account();
+        harness
+            .client_mut(SARO)
+            .group_add_participants(&convo_id, &[account])
+            .expect("saro adds");
+        harness.process_until_label("Saro applies the add", |h| members(h) == joiner);
+    }
+
+    let pax_key = harness.client(PAX).signer_key();
+    let opened = opened.borrow();
+    let readable: Vec<bool> = sent
+        .iter()
+        .map(|id| {
+            opened
+                .iter()
+                .any(|(signer, opened)| *signer == pax_key && opened == id)
+        })
+        .collect();
+    assert_eq!(readable, [true, true, true, true, false]);
 }

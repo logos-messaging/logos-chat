@@ -236,7 +236,12 @@ pub enum ExternalError {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use openmls::credentials::{BasicCredential, CredentialWithKey};
+    use openmls::prelude::KeyPackage;
+    use openmls_traits::signatures::{Signer, SignerError};
+
     use super::*;
+    use crate::conversation::mls_extensions::capabilities_with_group_metadata;
     use crate::inbox_v2::MlsEphemeralPqProvider;
 
     pub fn provider() -> MlsEphemeralPqProvider {
@@ -263,6 +268,50 @@ pub(super) mod tests {
         p.crypto()
             .signature_key_gen(CIPHER_SUITE.signature_algorithm())
             .expect("signature keypair")
+    }
+
+    /// A member with its own provider and signing key, for tests on real groups.
+    pub struct Member {
+        pub p: MlsEphemeralPqProvider,
+        pub private: Vec<u8>,
+        pub public: Vec<u8>,
+    }
+
+    impl Signer for Member {
+        fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+            self.p
+                .crypto()
+                .sign(SignatureScheme::ED25519, payload, &self.private)
+                .map_err(|_| SignerError::SigningError)
+        }
+
+        fn signature_scheme(&self) -> SignatureScheme {
+            SignatureScheme::ED25519
+        }
+    }
+
+    impl Member {
+        pub fn new() -> Self {
+            let p = provider();
+            let (private, public) = leaf_key(&p);
+            Self { p, private, public }
+        }
+
+        pub fn credential(&self) -> CredentialWithKey {
+            CredentialWithKey {
+                credential: BasicCredential::new(self.public.clone()).into(),
+                signature_key: self.public.clone().into(),
+            }
+        }
+
+        pub fn key_package(&self) -> KeyPackage {
+            KeyPackage::builder()
+                .leaf_node_capabilities(capabilities_with_group_metadata())
+                .build(CIPHER_SUITE, &self.p, self, self.credential())
+                .expect("key package")
+                .key_package()
+                .clone()
+        }
     }
 
     pub fn signed(p: &MlsEphemeralPqProvider, mut b: EpochBeacon, private: &[u8]) -> EpochBeacon {

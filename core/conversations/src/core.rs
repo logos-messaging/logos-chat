@@ -326,6 +326,20 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
     }
 
+    /// The GroupV3 message in the envelope `data` with junk for content, its header re-encrypted
+    /// under this client's key, as a member could send.
+    #[cfg(feature = "test-support")]
+    pub fn group_forge_content(
+        &self,
+        convo_id: &str,
+        data: &[u8],
+    ) -> Result<crate::AddressedEnvelope, ChatError> {
+        match self.cached_convos.get(convo_id) {
+            Some(ConvoTypeOwned::Group(group_convo)) => group_convo.forge_content(data),
+            _ => Err(ChatError::NoConvo(convo_id.to_string())),
+        }
+    }
+
     fn request_readd(&mut self, convo_id: &str, next_answerer: bool) -> Result<usize, ChatError> {
         let convo = self
             .cached_convos
