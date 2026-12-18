@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use openmls::group::MlsGroup;
 use sds::{Channel, Config, Event, SDSRecord, StartPoint};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::conversation::ConversationId;
 use crate::errors::SendError;
@@ -18,11 +19,23 @@ use super::{GroupV3Convo, debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The longest delivery id kept as a retrieval hint, so a full header still encrypts under
+/// `MAX_ENCRYPTED_HEADER_LEN`. A message without a hint can't be fetched: a member missing it waits
+/// for the sender's resend or gives up after the dependency timeout.
+const MAX_RETRIEVAL_HINT_LEN: usize = 256;
+
+/// The longest MLS group id we join. Every encrypted header carries it, hex-encoded, as the SDS
+/// channel id; ours are 16 bytes.
+pub(super) const MAX_GROUP_ID_LEN: usize = 32;
+
 /// GroupV3's packets over SDS: orders, resends and fetches them, and publishes what SDS sends.
 pub(super) struct SdsChannel {
     channel: Channel,
     convo_id: ConversationId,
     keys: ReliabilityKeys,
+    /// Each of our messages SDS may still resend, as first sent, so a resend keeps the key of the
+    /// epoch it was sent in. Dropped once SDS reports it acknowledged or given up.
+    sent: HashMap<String, EncryptedSdsMessage>,
 }
 
 /// What a receive or a tick changed, for GroupV3 to act on.
@@ -51,6 +64,7 @@ impl SdsChannel {
             channel: Channel::new(config).map_err(ChatError::generic)?,
             convo_id: convo_id.to_owned(),
             keys,
+            sent: HashMap::new(),
         })
     }
 
@@ -75,8 +89,8 @@ impl SdsChannel {
             .map_err(ChatError::generic)
     }
 
-    /// Logs `packet` and publishes it, and returns its place in the channel. An error means SDS
-    /// did not log it.
+    /// Logs `packet` and publishes it, and returns its place in the channel. An error means it
+    /// will not reach anyone: SDS did not log it, or its header could not be encrypted.
     pub(super) fn send<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
@@ -90,8 +104,12 @@ impl SdsChannel {
             // `Channel::send` always stamps the header.
             lamport_timestamp: record.header.lamport_timestamp.unwrap_or_default(),
         };
+        let message_id = record.header.message_id.clone();
+        let message = EncryptedSdsMessage::encrypt(record, &self.keys)
+            .map_err(|e| SendError::EncryptHeader(e.to_string()))?;
+        self.sent.insert(message_id.clone(), message.clone());
         // SDS resends a logged message, so a failed publish heals as a lost one does.
-        if let Err(e) = self.publish_record(cx, record) {
+        if let Err(e) = self.publish_record(cx, &message_id, message) {
             warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
         }
         Ok(start)
@@ -105,8 +123,15 @@ impl SdsChannel {
         message: EncryptedSdsMessage,
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<SdsOutput, ChatError> {
-        let record = message.try_into_record()?;
         let mut output = SdsOutput::default();
+        // Not ours to read: an outsider's, or encrypted under a key we never held or dropped.
+        let record = match message.decrypt(&self.keys) {
+            Ok(record) => record,
+            Err(e) => {
+                debug!(convo = %self.convo_id, error = %e, "dropping an sds message we cannot decrypt");
+                return Ok(output);
+            }
+        };
         // SDS keeps the first record under an id, so a forged one would cause a real message to be dropped.
         if let Some(content) = &record.content
             && message_id_for(content) != record.header.message_id
@@ -128,7 +153,7 @@ impl SdsChannel {
             .as_ref()
             .and_then(|c| GroupV3Packet::from_sds_content(&record.header.message_id, c).ok());
 
-        let retrieval_hint = delivery_info.map(|info| info.delivery_msg_id.as_bytes().to_vec());
+        let retrieval_hint = delivery_info.and_then(|info| self.kept_hint(&info.delivery_msg_id));
         match self.channel.receive(record, retrieval_hint, now_ms(cx)) {
             Ok(events) => self.handle_events(cx, events, arriving, &mut output),
             // A peer's record SDS refuses is dropped, like a released message that fails.
@@ -155,8 +180,7 @@ impl SdsChannel {
         message_id: &str,
         info: &DeliveryInfo,
     ) -> Result<(), ChatError> {
-        self.channel
-            .set_retrieval_hint(message_id, info.delivery_msg_id.as_bytes().to_vec())
+        self.keep_retrieval_hint(message_id, &info.delivery_msg_id)
             .map_err(ChatError::generic)
     }
 
@@ -187,25 +211,24 @@ impl SdsChannel {
                 },
                 Event::Resend(record) => {
                     observations.push(debug_events::sds_resent(&record));
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
+                    if let Err(e) = self.republish(cx, record) {
+                        warn!(convo = %self.convo_id, error = %e, "failed to resend sds record");
                     }
                 }
+                // Repair is off. A repaired record would need its first encryption too.
                 Event::Repair(record) => {
-                    if let Err(e) = self.publish_record(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
+                    if let Err(e) = self.republish(cx, record) {
+                        warn!(convo = %self.convo_id, error = %e, "failed to repair sds record");
                     }
                 }
                 // SDS logs no sync message, so it has no hint to keep.
                 Event::Sync(record) => {
-                    let msg = EncryptedSdsMessage::from_record(record);
-                    let env = msg.into_envelope(self.convo_id.clone());
-
-                    if let Err(e) = GroupV3Convo::publish_envelope(cx, env) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
+                    if let Err(e) = self.publish_sync(cx, record) {
+                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds sync");
                     }
                 }
                 Event::MessageAcknowledged { message_id } => {
+                    self.sent.remove(&message_id);
                     observations.push(Observation::Delivered(message_id))
                 }
                 Event::MessageBuffered {
@@ -236,6 +259,7 @@ impl SdsChannel {
                     observations.push(debug_events::sds_lost(message_id, reason))
                 }
                 Event::SendFailed { message_id } => {
+                    self.sent.remove(&message_id);
                     observations.push(debug_events::sds_send_failed(message_id))
                 }
             }
@@ -263,33 +287,128 @@ impl SdsChannel {
         None
     }
 
-    /// Publishes a record SDS logged, and gives its message the id the delivery service returned
-    /// as its retrieval hint, which later histories name it by. An id the service reports later
-    /// comes through `handle_delivery_report`.
-    fn publish_record<S: ExternalServices>(
+    /// Publishes a sync, which SDS does not log.
+    fn publish_sync<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+        record: SDSRecord,
+    ) -> Result<(), SendError> {
+        let env = EncryptedSdsMessage::encrypt(record, &self.keys)
+            .map_err(|e| SendError::EncryptHeader(e.to_string()))?
+            .into_envelope(self.convo_id.clone());
+        GroupV3Convo::publish_envelope(cx, env)
+    }
+
+    /// `message` with junk for content, its header decrypted and re-encrypted under our key.
+    #[cfg(feature = "test-support")]
+    pub(super) fn forge_content(
+        &self,
+        message: EncryptedSdsMessage,
+    ) -> Result<crate::AddressedEnvelope, ChatError> {
+        let mut record = message.decrypt(&self.keys).map_err(ChatError::generic)?;
+        record.content = Some(b"junk".to_vec());
+        let message =
+            EncryptedSdsMessage::encrypt(record, &self.keys).map_err(ChatError::generic)?;
+        Ok(message.into_envelope(self.convo_id.clone()))
+    }
+
+    /// Publishes a record SDS logged again, exactly as first sent.
+    fn republish<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         record: SDSRecord,
     ) -> Result<(), SendError> {
-        let message_id = record.header.message_id.clone();
-        let env = EncryptedSdsMessage::from_record(record).into_envelope(self.convo_id.clone());
+        let message_id = record.header.message_id;
+        let message = self.sent.get(&message_id).cloned().ok_or_else(|| {
+            SendError::EncryptHeader(format!("no sent copy kept for {message_id}"))
+        })?;
+        self.publish_record(cx, &message_id, message)
+    }
+
+    /// Publishes a message SDS logged, and gives it the id the delivery service returned as its
+    /// retrieval hint, which later histories name it by. An id the service reports later comes
+    /// through `handle_delivery_report`.
+    fn publish_record<S: ExternalServices>(
+        &mut self,
+        cx: &mut ServiceContext<S>,
+        message_id: &str,
+        message: EncryptedSdsMessage,
+    ) -> Result<(), SendError> {
+        let env = message.into_envelope(self.convo_id.clone());
         let published = cx
             .ds
-            .publish_tracked(env, &self.convo_id, &message_id)
+            .publish_tracked(env, &self.convo_id, message_id)
             .map_err(|e| SendError::Delivery(e.to_string()))?;
 
         let Some(delivery_msg_id) = published else {
             return Ok(());
         };
-
-        let hint = delivery_msg_id.as_bytes().to_vec();
-        if let Err(e) = self.channel.set_retrieval_hint(&message_id, hint) {
+        if let Err(e) = self.keep_retrieval_hint(message_id, &delivery_msg_id) {
             warn!(convo = %self.convo_id, error = %e, "failed to keep the retrieval hint");
         }
         Ok(())
+    }
+
+    /// Keeps `delivery_msg_id` as `message_id`'s retrieval hint, unless it is too long to keep
+    /// every header under the encrypted-header limit.
+    fn keep_retrieval_hint(
+        &mut self,
+        message_id: &str,
+        delivery_msg_id: &DeliveryMsgId,
+    ) -> Result<(), sds::Error> {
+        match self.kept_hint(delivery_msg_id) {
+            Some(hint) => self.channel.set_retrieval_hint(message_id, hint),
+            None => Ok(()),
+        }
+    }
+
+    /// `delivery_msg_id` as a retrieval hint, or `None` if it is too long to keep.
+    fn kept_hint(&self, delivery_msg_id: &DeliveryMsgId) -> Option<Vec<u8>> {
+        let hint = delivery_msg_id.as_bytes();
+        if hint.len() > MAX_RETRIEVAL_HINT_LEN {
+            warn!(convo = %self.convo_id, len = hint.len(), "not keeping an oversized retrieval hint");
+            return None;
+        }
+        Some(hint.to_vec())
     }
 }
 
 fn now_ms<S: ExternalServices>(cx: &ServiceContext<S>) -> u64 {
     cx.clock.now().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use sds::{HistoryEntry, OutgoingMessage};
+
+    use super::*;
+
+    #[test]
+    fn a_header_full_of_the_longest_kept_hints_still_encrypts() {
+        let long = |c: char| c.to_string().repeat(128);
+        let config = Config::new(long('s'), "c".repeat(2 * MAX_GROUP_ID_LEN));
+        let entries = config.max_causal_history;
+        let mut channel = Channel::new(config).unwrap();
+        let mut record = channel
+            .send(
+                OutgoingMessage {
+                    message_id: long('m'),
+                    content: b"content".to_vec(),
+                    retrieval_hint: None,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(record.header.bloom_filter.is_some());
+        record.header.causal_history = (0..entries)
+            .map(|_| HistoryEntry {
+                message_id: long('h'),
+                retrieval_hint: Some(vec![0; MAX_RETRIEVAL_HINT_LEN]),
+                sender_id: Some(long('s')),
+            })
+            .collect();
+
+        let keys = ReliabilityKeys::for_test(1, 1..=1);
+        assert!(EncryptedSdsMessage::encrypt(record, &keys).is_ok());
+    }
 }

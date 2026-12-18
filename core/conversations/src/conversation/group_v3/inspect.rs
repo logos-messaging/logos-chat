@@ -57,24 +57,20 @@ pub fn beacon_signed_by(data: &[u8], convo_id: &str, signer: &SignerKey) -> Opti
 
 /// Whether the envelope is an MLS commit.
 pub fn is_commit(data: &[u8]) -> bool {
-    let Some(content) = message(data)
-        .and_then(|m| m.try_into_record().ok())
-        .and_then(|r| r.content)
-    else {
+    let Some(content) = message(data).map(EncryptedSdsMessage::into_payload) else {
         return false;
     };
-    GroupV3Packet::decode(content.as_slice())
+    GroupV3Packet::decode(content.as_ref())
         .ok()
         .and_then(|p| p.protocol_message().ok().flatten())
         .is_some_and(|m| m.content_type() == ContentType::Commit)
 }
 
-/// The message in `data` with junk for content, still under its message id, as anyone who saw it
-/// could send.
+/// The message in `data` with junk for content, still under its sealed header, as anyone who saw
+/// it could send.
 pub fn with_junk_content(data: &[u8], convo_id: &str) -> Option<AddressedEnvelope> {
-    let mut record = message(data)?.try_into_record().ok()?;
-    record.content = Some(b"junk".to_vec());
-    Some(EncryptedSdsMessage::from_record(record).into_envelope(convo_id.to_string()))
+    let message = message(data)?.with_payload(&b"junk"[..]);
+    Some(message.into_envelope(convo_id.to_string()))
 }
 
 /// An unsigned re-add request naming `signer`, sealed to the key in the beacon

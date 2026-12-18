@@ -63,7 +63,7 @@ use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
-use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
+use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
@@ -153,6 +153,13 @@ impl GroupV3Convo {
         // Read before `build` consumes the builder. Unverified until `build` succeeds, and
         // `for_joiner` checks the epoch against the built group.
         let group_info = join.processed_welcome().unverified_group_info();
+        // A longer one would make every encrypted header too big to send.
+        let group_id_len = group_info.group_id().as_slice().len();
+        if group_id_len > MAX_GROUP_ID_LEN {
+            return Err(ChatError::generic(format!(
+                "group id of {group_id_len} bytes, longer than {MAX_GROUP_ID_LEN}"
+            )));
+        }
         let carried =
             WelcomeKeys::from_group_info(group_info.extensions(), group_info.epoch().as_u64())
                 .map_err(ChatError::generic)?;
@@ -562,6 +569,13 @@ where
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
         GroupV3Convo::force_readd(self, cx, signer)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn forge_content(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+        let envelope = crate::proto::EnvelopeV1::decode(data).map_err(ChatError::generic)?;
+        let message = EncryptedSdsMessage::decode(envelope.payload.as_ref())?;
+        self.channel.forge_content(message)
     }
 }
 

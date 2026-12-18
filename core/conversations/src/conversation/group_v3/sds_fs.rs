@@ -1,40 +1,54 @@
-//! SDS reliability keys, after the SDS-FS LIP.
+//! Forward-secret SDS headers, after the SDS-FS LIP.
 //!
-//! An SDS header names message ids, senders and retrieval hints, so the LIP seals it under a key
+//! An SDS header names message ids, senders and retrieval hints, so it is encrypted under a key
 //! only members hold. Every epoch E has a reliability key. Epoch E's exporter derives the key for
-//! E + [`LAG`], so a member at E already holds the keys a peer up to [`LAG`] epochs ahead seals
+//! E + [`LAG`], so a member at E already holds the keys a peer up to [`LAG`] epochs ahead encrypts
 //! under, and the previous epoch's key covers a peer that has not merged yet. Older keys are
 //! dropped.
 //!
 //! A joiner cannot derive the keys before its first epoch's, so the adder sends them in the
 //! Welcome's GroupInfo, starting at the adder's epoch for messages sent while the add was in
-//! flight. The joiner can therefore read the headers, not the content, of every message sealed
+//! flight. The joiner can therefore read the headers, not the content, of every message encrypted
 //! in the epoch before it joined. A new group draws its first [`LAG`] keys at random.
 //!
-//! A removed member keeps the keys it held, but its exporter fails once it is removed, so it
-//! derives no further key.
-//!
-//! The keys in a Welcome are only as forward-secret as the KeyPackage it is encrypted to. Whoever
-//! later learns a last-resort KeyPackage's init key reads them, as it reads the Welcome's group
-//! secrets.
+//! Limits:
+//! - The epoch is not on the wire, so a receiver tries each key it holds: at most `LAG + 2` AEAD
+//!   decryptions of a header no longer than [`MAX_ENCRYPTED_HEADER_LEN`].
+//! - A removed member keeps the keys it held, so it reads headers for [`LAG`] epochs after the
+//!   commit that removed it.
+//! - A header whose epoch key was dropped can no longer be read, so a far-behind peer's resend
+//!   is not repaired.
+//! - The keys in a Welcome are only as forward-secret as the KeyPackage it is encrypted to.
+//!   Whoever later learns a last-resort KeyPackage's init key reads them, as it reads the
+//!   Welcome's group secrets.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use openmls::extensions::{Extension, Extensions, UnknownExtension};
 use openmls::group::MlsGroup;
 use openmls::messages::group_info::GroupInfo;
 use openmls_traits::OpenMlsProvider;
 use prost::Message;
+use prost::bytes::Bytes;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::conversation::mls_extensions::SDS_KEYS_EXTENSION_TYPE;
+use crate::utils::{blake2b_bytes, hash_size};
 
 /// How many epochs ahead a member holds keys for.
 pub(super) const LAG: u64 = 4;
 
+/// The longest encrypted header a member decrypts. A real one is a few KiB: ten history entries
+/// and a 360-byte bloom filter.
+pub(super) const MAX_ENCRYPTED_HEADER_LEN: usize = 8 * 1024;
+
 const EXPORTER_LABEL: &str = "logos-chat reliability key v1";
+const AAD_LABEL: &[u8] = b"sds-hdr-v1";
 const KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 24;
 
 /// The longest joiner extension: the first epoch as a varint, then `LAG + 1` length-prefixed keys.
 const MAX_JOINER_KEYS_LEN: usize = (1 + 10) + (LAG as usize + 1) * (1 + 1 + KEY_LEN);
@@ -55,6 +69,25 @@ pub(super) enum ReliabilityKeyError {
     WrongEpoch { got: u64, expected: u64 },
     #[error("epoch {0} leaves no room for the keys LAG epochs ahead")]
     EpochOverflow(u64),
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(super) enum HeaderError {
+    #[error("encrypted header of {0} bytes is over the limit")]
+    TooLarge(usize),
+    #[error("encrypted header is malformed")]
+    Malformed,
+    #[error("no reliability key decrypts the header")]
+    NoKey,
+}
+
+/// The SDS-FS wire form of an encrypted header.
+#[derive(Clone, PartialEq, Message)]
+struct EncryptedSdsHeader {
+    #[prost(bytes = "bytes", tag = "1")]
+    nonce: Bytes,
+    #[prost(bytes = "bytes", tag = "2")]
+    ciphertext: Bytes,
 }
 
 /// The keys a joiner cannot derive, carried in the Welcome's GroupInfo.
@@ -225,6 +258,67 @@ impl ReliabilityKeys {
             UnknownExtension(carried.encode_to_vec()),
         ))
     }
+
+    /// Encrypts `header` under our epoch's key, bound to `payload`.
+    pub(super) fn encrypt(&self, header: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
+        // `advance` never drops the key of the epoch it moves to.
+        let key = self.keys.get(&self.epoch).ok_or(HeaderError::NoKey)?;
+        let nonce: [u8; NONCE_LEN] = rand::random();
+        let aad = header_aad(self.epoch, payload);
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: header,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| HeaderError::Malformed)?;
+        let encrypted = EncryptedSdsHeader {
+            nonce: nonce.to_vec().into(),
+            ciphertext: ciphertext.into(),
+        }
+        .encode_to_vec();
+        if encrypted.len() > MAX_ENCRYPTED_HEADER_LEN {
+            return Err(HeaderError::TooLarge(encrypted.len()));
+        }
+        Ok(encrypted)
+    }
+
+    /// Decrypts a header encrypted under any key we hold and bound to `payload`.
+    pub(super) fn decrypt(&self, encrypted: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
+        if encrypted.len() > MAX_ENCRYPTED_HEADER_LEN {
+            return Err(HeaderError::TooLarge(encrypted.len()));
+        }
+        let encrypted =
+            EncryptedSdsHeader::decode(encrypted).map_err(|_| HeaderError::Malformed)?;
+        if encrypted.nonce.len() != NONCE_LEN {
+            return Err(HeaderError::Malformed);
+        }
+        let nonce = XNonce::from_slice(&encrypted.nonce);
+        let payload_hash = blake2b_bytes::<hash_size::SdsPayloadHash>(&[payload]);
+        self.candidates()
+            .find_map(|(epoch, key)| {
+                let aad = header_aad_from_hash(epoch, &payload_hash);
+                XChaCha20Poly1305::new(key.as_ref().into())
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: &encrypted.ciphertext,
+                            aad: &aad,
+                        },
+                    )
+                    .ok()
+            })
+            .ok_or(HeaderError::NoKey)
+    }
+
+    /// Our epoch's key first, then the ones ahead of it, then the previous epoch's.
+    fn candidates(&self) -> impl Iterator<Item = (u64, &Key)> {
+        let ahead = self.keys.range(self.epoch..);
+        let behind = self.keys.range(..self.epoch);
+        ahead.chain(behind).map(|(&e, key)| (e, key))
+    }
 }
 
 #[cfg(test)]
@@ -267,12 +361,97 @@ fn derive_key(
     Ok(Zeroizing::new(key))
 }
 
+/// The SDS-FS LIP's `HeaderAAD`:
+/// `uint8(len(label)) || label || uint64_be(epoch) || HASH(payload)`.
+fn header_aad(epoch: u64, payload: &[u8]) -> Vec<u8> {
+    header_aad_from_hash(
+        epoch,
+        &blake2b_bytes::<hash_size::SdsPayloadHash>(&[payload]),
+    )
+}
+
+fn header_aad_from_hash(epoch: u64, payload_hash: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(1 + AAD_LABEL.len() + 8 + payload_hash.len());
+    aad.push(AAD_LABEL.len() as u8);
+    aad.extend_from_slice(AAD_LABEL);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(payload_hash);
+    aad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn keys_at(epoch: u64, range: std::ops::RangeInclusive<u64>) -> ReliabilityKeys {
         ReliabilityKeys::for_test(epoch, range)
+    }
+
+    #[test]
+    fn header_aad_follows_the_lip_layout() {
+        let aad = header_aad(0x0102, b"payload");
+        let hash = blake2b_bytes::<hash_size::SdsPayloadHash>(&[b"payload"]);
+        let mut expected = vec![10];
+        expected.extend_from_slice(b"sds-hdr-v1");
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 2]);
+        expected.extend_from_slice(&hash);
+        assert_eq!(aad, expected);
+        assert_eq!(
+            hex::encode(hash),
+            "3cf2d09da453bbdd6b68d8a1acd5f15ba23ba46d4ff087592b3d319432500a50"
+        );
+    }
+
+    #[test]
+    fn a_member_up_to_lag_epochs_behind_opens_the_header() {
+        let receiver = keys_at(10, 9..=14);
+        for sender_epoch in 9..=14 {
+            let sender = keys_at(sender_epoch, sender_epoch..=sender_epoch);
+            let encrypted = sender.encrypt(b"header", b"payload").unwrap();
+            assert_eq!(receiver.decrypt(&encrypted, b"payload").unwrap(), b"header");
+        }
+    }
+
+    #[test]
+    fn a_header_encrypted_outside_the_window_does_not_decrypt() {
+        let receiver = keys_at(10, 9..=14);
+        for sender_epoch in [8, 15] {
+            let sender = keys_at(sender_epoch, sender_epoch..=sender_epoch);
+            let encrypted = sender.encrypt(b"header", b"payload").unwrap();
+            assert_eq!(
+                receiver.decrypt(&encrypted, b"payload"),
+                Err(HeaderError::NoKey)
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_moved_onto_another_payload_does_not_open() {
+        let keys = keys_at(10, 9..=14);
+        let encrypted = keys.encrypt(b"header", b"payload").unwrap();
+        assert_eq!(keys.decrypt(&encrypted, b"other"), Err(HeaderError::NoKey));
+    }
+
+    #[test]
+    fn encrypting_without_our_epochs_key_is_refused() {
+        let keys = ReliabilityKeys::for_test(5, 1..=3);
+        assert_eq!(keys.encrypt(b"header", b"payload"), Err(HeaderError::NoKey));
+    }
+
+    #[test]
+    fn an_oversized_or_malformed_header_is_refused_before_any_open() {
+        let keys = keys_at(10, 9..=14);
+        let big = vec![0; MAX_ENCRYPTED_HEADER_LEN + 1];
+        assert_eq!(
+            keys.decrypt(&big, b""),
+            Err(HeaderError::TooLarge(MAX_ENCRYPTED_HEADER_LEN + 1))
+        );
+        let short_nonce = EncryptedSdsHeader {
+            nonce: vec![0; NONCE_LEN - 1].into(),
+            ciphertext: vec![0; 32].into(),
+        }
+        .encode_to_vec();
+        assert_eq!(keys.decrypt(&short_nonce, b""), Err(HeaderError::Malformed));
     }
 
     #[test]

@@ -21,6 +21,7 @@ crypto = { workspace = true }
 # External dependencies (sorted)
 alloy = "2.0"
 base64 = "0.22"
+chacha20poly1305 = "0.10.1"
 chat-proto = { workspace = true }
 de-mls = { git = "https://github.com/vacp2p/de-mls", rev = "4d85a02" }
 hashgraph-like-consensus = "0.6.0"
