@@ -45,7 +45,7 @@ pub(super) const LAG: u64 = 4;
 /// 360-byte bloom filter.
 pub(super) const MAX_SEALED_HEADER_LEN: usize = 8 * 1024;
 
-const EXPORTER_LABEL: &str = "logos-chat sds reliability key v1";
+const EXPORTER_LABEL: &str = "logos-chat reliability key v1";
 const AAD_LABEL: &[u8] = b"sds-hdr-v1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
@@ -59,8 +59,8 @@ type Key = Zeroizing<[u8; KEY_LEN]>;
 pub(super) enum ReliabilityKeyError {
     #[error("deriving a reliability key: {0}")]
     Derive(String),
-    #[error("no reliability key held for epoch {0}")]
-    NotHeld(u64),
+    #[error("no reliability key for epoch {0} to give a joiner")]
+    KeyNotFound(u64),
     #[error("the Welcome carries no SDS reliability keys")]
     Missing,
     #[error("the Welcome's SDS reliability keys are malformed")]
@@ -69,8 +69,6 @@ pub(super) enum ReliabilityKeyError {
     WrongEpoch { got: u64, expected: u64 },
     #[error("epoch {0} leaves no room for the keys LAG epochs ahead")]
     EpochOverflow(u64),
-    #[error("the reliability keys are at epoch {keys}, the group at {group}")]
-    OutOfStep { keys: u64, group: u64 },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -236,26 +234,19 @@ impl ReliabilityKeys {
         Ok(())
     }
 
-    /// The GroupInfo extension for a Welcome into the epoch after `group_epoch`: the keys a joiner
-    /// there cannot derive, from our epoch's through [`LAG`] - 1 past the next. Fails if the keys
-    /// are not at `group_epoch`, as the joiner would refuse them once its add has landed.
+    /// The GroupInfo extension for the Welcome that a commit at `group_epoch` sends: the keys for
+    /// `group_epoch` through `group_epoch + LAG`, which the joiner can't derive itself.
     pub(super) fn joiner_extension(
         &self,
         group_epoch: u64,
     ) -> Result<Extension, ReliabilityKeyError> {
-        if self.epoch != group_epoch {
-            return Err(ReliabilityKeyError::OutOfStep {
-                keys: self.epoch,
-                group: group_epoch,
-            });
-        }
-        let first_epoch = self.epoch;
+        let first_epoch = group_epoch;
         let keys = (first_epoch..=first_epoch + LAG)
             .map(|e| {
                 self.keys
                     .get(&e)
                     .map(|key| key.to_vec())
-                    .ok_or(ReliabilityKeyError::NotHeld(e))
+                    .ok_or(ReliabilityKeyError::KeyNotFound(e))
             })
             .collect::<Result<_, _>>()?;
         let carried = JoinerKeys { first_epoch, keys };
@@ -530,11 +521,11 @@ mod tests {
     }
 
     #[test]
-    fn the_joiner_extension_reports_a_key_it_does_not_hold() {
+    fn the_joiner_extension_reports_a_missing_key() {
         let keys = keys_at(10, 9..=13);
         assert!(matches!(
             keys.joiner_extension(10),
-            Err(ReliabilityKeyError::NotHeld(14))
+            Err(ReliabilityKeyError::KeyNotFound(14))
         ));
     }
 
@@ -543,10 +534,7 @@ mod tests {
         let keys = keys_at(10, 9..=14);
         assert!(matches!(
             keys.joiner_extension(11),
-            Err(ReliabilityKeyError::OutOfStep {
-                keys: 10,
-                group: 11
-            })
+            Err(ReliabilityKeyError::KeyNotFound(15))
         ));
     }
 
@@ -606,7 +594,7 @@ mod tests {
             let exported = group
                 .export_secret(
                     saro.p.crypto(),
-                    "logos-chat sds reliability key v1",
+                    "logos-chat reliability key v1",
                     &[],
                     KEY_LEN,
                 )
