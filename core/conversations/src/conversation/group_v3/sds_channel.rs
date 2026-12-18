@@ -197,13 +197,19 @@ impl SdsChannel {
                         &buffered_dependencies,
                     ));
                 }
-                // When two commits are made at the same time and we lose one, only a peer's sync
-                // can tell us about it, because no other message points to it in time. So we fetch
-                // what SDS reports from the sync too. Otherwise we finalize a different commit than
-                // the rest of the group, and that is a fork.
-                // TODO: this works only if a peer syncs before the finalize timer fires, and a
-                // small group doesn't guarantee that. Sending a sync soon after a commit arrives
-                // would close the gap.
+                // SDS reports a missing message when a content message or a sync first names it.
+                // In a quiet group, a commit lost here may be named only by syncs. Without this
+                // fetch we would finalize a different commit than the rest of the group: a fork.
+                // TODO: this needs a member that holds the lost commit to sync in time, which a
+                // small group doesn't guarantee. Say a group has three members, A and B commit at
+                // once, and C misses A's commit. A member syncs only after hearing nothing for the
+                // sync interval, and every frame it receives restarts that wait. C heard less, so
+                // its wait tends to end first, and its sync restarts A's and B's. C's sync can't
+                // name the commit C lacks, so if C keeps syncing first, C never learns of it
+                // before the finalize timer fires (see test_group_v3_fetch_on_sync). A larger
+                // group can show the same, but rarely, as more members hold the commit and one of
+                // them is likelier to sync first. A sync soon after a commit arrives would bound
+                // this; in a small group that extra sync adds little traffic.
                 Event::Retrieve(missing) => to_fetch.extend(fetchable(missing)),
                 Event::MessageIgnored { message_id, reason } => {
                     observations.push(debug_events::sds_ignored(message_id, reason))
