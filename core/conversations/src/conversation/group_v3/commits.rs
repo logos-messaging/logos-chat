@@ -2,7 +2,6 @@ use openmls::group::StagedCommit;
 use openmls_traits::OpenMlsProvider as _;
 use tracing::{info, warn};
 
-use crate::conversation::mls_groups::HasMlsConvo as _;
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::service_context::ServiceContext;
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
@@ -107,7 +106,7 @@ impl GroupV3Convo {
         // Record the fingerprint of the final state, to catch any state bugs
         self.epoch_data.advance_to(
             self.mls_group.epoch().as_u64(),
-            EpochFingerprint::from_group(self.mls_group()),
+            EpochFingerprint::from_group(&self.mls_group),
         );
 
         self.drop_expired_deferred_commits();
