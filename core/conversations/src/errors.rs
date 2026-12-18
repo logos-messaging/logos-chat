@@ -126,6 +126,6 @@ pub enum SendError {
     MlsMergeCommit(#[from] MergePendingCommitError<MemoryStorageError>),
     #[error("sds: {0}")]
     Sds(#[from] sds::Error),
-    #[error("sealing the sds header: {0}")]
-    SealHeader(String),
+    #[error("encrypting the sds header: {0}")]
+    EncryptHeader(String),
 }

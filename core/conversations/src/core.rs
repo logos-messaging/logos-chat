@@ -319,7 +319,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
     }
 
-    /// The GroupV3 message in the envelope `data` with junk for content, its header resealed
+    /// The GroupV3 message in the envelope `data` with junk for content, its header re-encrypted
     /// under this client's key, as a member could send.
     #[cfg(feature = "test-support")]
     pub fn group_forge_content(

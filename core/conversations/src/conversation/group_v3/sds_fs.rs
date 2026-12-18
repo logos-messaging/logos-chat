@@ -1,19 +1,19 @@
 //! Forward-secret SDS headers, after the SDS-FS LIP.
 //!
-//! An SDS header names message ids, senders and retrieval hints, so it is sealed under a key only
-//! members hold. Every epoch E has a reliability key. Epoch E's exporter derives the key for
-//! E + [`LAG`], so a member at E already holds the keys a peer up to [`LAG`] epochs ahead seals
+//! An SDS header names message ids, senders and retrieval hints, so it is encrypted under a key
+//! only members hold. Every epoch E has a reliability key. Epoch E's exporter derives the key for
+//! E + [`LAG`], so a member at E already holds the keys a peer up to [`LAG`] epochs ahead encrypts
 //! under, and the previous epoch's key covers a peer that has not merged yet. Older keys are
 //! dropped.
 //!
 //! A joiner cannot derive the keys before its first epoch's, so the adder sends them in the
 //! Welcome's GroupInfo, starting at the adder's epoch for messages sent while the add was in
-//! flight. The joiner can therefore read the headers, not the content, of every message sealed
+//! flight. The joiner can therefore read the headers, not the content, of every message encrypted
 //! in the epoch before it joined. A new group draws its first [`LAG`] keys at random.
 //!
 //! Limits:
 //! - The epoch is not on the wire, so a receiver tries each key it holds: at most `LAG + 2` AEAD
-//!   opens of a header no longer than [`MAX_SEALED_HEADER_LEN`].
+//!   decryptions of a header no longer than [`MAX_ENCRYPTED_HEADER_LEN`].
 //! - A removed member keeps the keys it held, so it reads headers for [`LAG`] epochs after the
 //!   commit that removed it.
 //! - A header whose epoch key was dropped can no longer be read, so a far-behind peer's resend
@@ -41,9 +41,9 @@ use crate::utils::{blake2b_bytes, hash_size};
 /// How many epochs ahead a member holds keys for.
 pub(super) const LAG: u64 = 4;
 
-/// The longest sealed header a member opens. A real one is a few KiB: ten history entries and a
-/// 360-byte bloom filter.
-pub(super) const MAX_SEALED_HEADER_LEN: usize = 8 * 1024;
+/// The longest encrypted header a member decrypts. A real one is a few KiB: ten history entries
+/// and a 360-byte bloom filter.
+pub(super) const MAX_ENCRYPTED_HEADER_LEN: usize = 8 * 1024;
 
 const EXPORTER_LABEL: &str = "logos-chat reliability key v1";
 const AAD_LABEL: &[u8] = b"sds-hdr-v1";
@@ -73,15 +73,15 @@ pub(super) enum ReliabilityKeyError {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum HeaderError {
-    #[error("sealed header of {0} bytes is over the limit")]
+    #[error("encrypted header of {0} bytes is over the limit")]
     TooLarge(usize),
-    #[error("sealed header is malformed")]
+    #[error("encrypted header is malformed")]
     Malformed,
-    #[error("no reliability key opens the header")]
+    #[error("no reliability key decrypts the header")]
     NoKey,
 }
 
-/// The SDS-FS wire form of a sealed header.
+/// The SDS-FS wire form of an encrypted header.
 #[derive(Clone, PartialEq, Message)]
 struct EncryptedSdsHeader {
     #[prost(bytes = "bytes", tag = "1")]
@@ -256,8 +256,8 @@ impl ReliabilityKeys {
         ))
     }
 
-    /// Seals `header` under our epoch's key, bound to `payload`.
-    pub(super) fn seal(&self, header: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
+    /// Encrypts `header` under our epoch's key, bound to `payload`.
+    pub(super) fn encrypt(&self, header: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
         // `advance` never drops the key of the epoch it moves to.
         let key = self.keys.get(&self.epoch).ok_or(HeaderError::NoKey)?;
         let nonce: [u8; NONCE_LEN] = rand::random();
@@ -271,27 +271,28 @@ impl ReliabilityKeys {
                 },
             )
             .map_err(|_| HeaderError::Malformed)?;
-        let sealed = EncryptedSdsHeader {
+        let encrypted = EncryptedSdsHeader {
             nonce: nonce.to_vec().into(),
             ciphertext: ciphertext.into(),
         }
         .encode_to_vec();
-        if sealed.len() > MAX_SEALED_HEADER_LEN {
-            return Err(HeaderError::TooLarge(sealed.len()));
+        if encrypted.len() > MAX_ENCRYPTED_HEADER_LEN {
+            return Err(HeaderError::TooLarge(encrypted.len()));
         }
-        Ok(sealed)
+        Ok(encrypted)
     }
 
-    /// Opens a header sealed under any key we hold and bound to `payload`.
-    pub(super) fn open(&self, sealed: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
-        if sealed.len() > MAX_SEALED_HEADER_LEN {
-            return Err(HeaderError::TooLarge(sealed.len()));
+    /// Decrypts a header encrypted under any key we hold and bound to `payload`.
+    pub(super) fn decrypt(&self, encrypted: &[u8], payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
+        if encrypted.len() > MAX_ENCRYPTED_HEADER_LEN {
+            return Err(HeaderError::TooLarge(encrypted.len()));
         }
-        let sealed = EncryptedSdsHeader::decode(sealed).map_err(|_| HeaderError::Malformed)?;
-        if sealed.nonce.len() != NONCE_LEN {
+        let encrypted =
+            EncryptedSdsHeader::decode(encrypted).map_err(|_| HeaderError::Malformed)?;
+        if encrypted.nonce.len() != NONCE_LEN {
             return Err(HeaderError::Malformed);
         }
-        let nonce = XNonce::from_slice(&sealed.nonce);
+        let nonce = XNonce::from_slice(&encrypted.nonce);
         let payload_hash = blake2b_bytes::<hash_size::SdsPayloadHash>(&[payload]);
         self.candidates()
             .find_map(|(epoch, key)| {
@@ -300,7 +301,7 @@ impl ReliabilityKeys {
                     .decrypt(
                         nonce,
                         Payload {
-                            msg: &sealed.ciphertext,
+                            msg: &encrypted.ciphertext,
                             aad: &aad,
                         },
                     )
@@ -403,48 +404,51 @@ mod tests {
         let receiver = keys_at(10, 9..=14);
         for sender_epoch in 9..=14 {
             let sender = keys_at(sender_epoch, sender_epoch..=sender_epoch);
-            let sealed = sender.seal(b"header", b"payload").unwrap();
-            assert_eq!(receiver.open(&sealed, b"payload").unwrap(), b"header");
+            let encrypted = sender.encrypt(b"header", b"payload").unwrap();
+            assert_eq!(receiver.decrypt(&encrypted, b"payload").unwrap(), b"header");
         }
     }
 
     #[test]
-    fn a_header_sealed_outside_the_window_does_not_open() {
+    fn a_header_encrypted_outside_the_window_does_not_decrypt() {
         let receiver = keys_at(10, 9..=14);
         for sender_epoch in [8, 15] {
             let sender = keys_at(sender_epoch, sender_epoch..=sender_epoch);
-            let sealed = sender.seal(b"header", b"payload").unwrap();
-            assert_eq!(receiver.open(&sealed, b"payload"), Err(HeaderError::NoKey));
+            let encrypted = sender.encrypt(b"header", b"payload").unwrap();
+            assert_eq!(
+                receiver.decrypt(&encrypted, b"payload"),
+                Err(HeaderError::NoKey)
+            );
         }
     }
 
     #[test]
     fn a_header_moved_onto_another_payload_does_not_open() {
         let keys = keys_at(10, 9..=14);
-        let sealed = keys.seal(b"header", b"payload").unwrap();
-        assert_eq!(keys.open(&sealed, b"other"), Err(HeaderError::NoKey));
+        let encrypted = keys.encrypt(b"header", b"payload").unwrap();
+        assert_eq!(keys.decrypt(&encrypted, b"other"), Err(HeaderError::NoKey));
     }
 
     #[test]
-    fn sealing_without_our_epochs_key_is_refused() {
+    fn encrypting_without_our_epochs_key_is_refused() {
         let keys = ReliabilityKeys::for_test(5, 1..=3);
-        assert_eq!(keys.seal(b"header", b"payload"), Err(HeaderError::NoKey));
+        assert_eq!(keys.encrypt(b"header", b"payload"), Err(HeaderError::NoKey));
     }
 
     #[test]
     fn an_oversized_or_malformed_header_is_refused_before_any_open() {
         let keys = keys_at(10, 9..=14);
-        let big = vec![0; MAX_SEALED_HEADER_LEN + 1];
+        let big = vec![0; MAX_ENCRYPTED_HEADER_LEN + 1];
         assert_eq!(
-            keys.open(&big, b""),
-            Err(HeaderError::TooLarge(MAX_SEALED_HEADER_LEN + 1))
+            keys.decrypt(&big, b""),
+            Err(HeaderError::TooLarge(MAX_ENCRYPTED_HEADER_LEN + 1))
         );
         let short_nonce = EncryptedSdsHeader {
             nonce: vec![0; NONCE_LEN - 1].into(),
             ciphertext: vec![0; 32].into(),
         }
         .encode_to_vec();
-        assert_eq!(keys.open(&short_nonce, b""), Err(HeaderError::Malformed));
+        assert_eq!(keys.decrypt(&short_nonce, b""), Err(HeaderError::Malformed));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! AddressedEnvelope                                 delivery address + convo id
 //! └── EncryptedSdsMessage                           protobuf
 //!     ├── encrypted_sds_header                      bytes
-//!     │   └── EncryptedSdsHeader                    protobuf; SDS-FS
+//!     │   └── EncryptedSdsHeader                    protobuf
 //!     │       ├── nonce                             24 random bytes
 //!     │       └── ciphertext                        XChaCha20-Poly1305 under an epoch's reliability key
 //!     │           └── SdsHeader                     protobuf; the SDS spec's Message without content

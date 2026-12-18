@@ -17,31 +17,19 @@ pub struct EncryptedSdsMessage {
 }
 
 impl EncryptedSdsMessage {
-    /// Seals `record`'s header under our epoch's reliability key, bound to its content.
-    pub fn seal(record: SDSRecord, keys: &ReliabilityKeys) -> Result<Self, HeaderError> {
+    /// Encrypts `record`'s header under our epoch's reliability key, bound to its content.
+    pub fn encrypt(record: SDSRecord, keys: &ReliabilityKeys) -> Result<Self, HeaderError> {
         let payload: Bytes = record.content.unwrap_or_default().into();
         let header = SdsHeader::from(record.header).encode_to_vec();
         Ok(Self {
-            encrypted_sds_header: keys.seal(&header, &payload)?.into(),
+            encrypted_sds_header: keys.encrypt(&header, &payload)?.into(),
             payload,
         })
     }
 
-    /// `record`'s content under a header sealed earlier, for a resend to keep that seal.
-    pub fn with_sealed_header(sealed_header: Bytes, record: SDSRecord) -> Self {
-        Self {
-            encrypted_sds_header: sealed_header,
-            payload: record.content.unwrap_or_default().into(),
-        }
-    }
-
-    pub fn sealed_header(&self) -> Bytes {
-        self.encrypted_sds_header.clone()
-    }
-
-    /// Opens the header with any reliability key we hold.
-    pub fn open(self, keys: &ReliabilityKeys) -> Result<SDSRecord, HeaderError> {
-        let header = keys.open(&self.encrypted_sds_header, &self.payload)?;
+    /// Decrypts the header with any reliability key we hold.
+    pub fn decrypt(self, keys: &ReliabilityKeys) -> Result<SDSRecord, HeaderError> {
+        let header = keys.decrypt(&self.encrypted_sds_header, &self.payload)?;
         let header = SdsHeader::decode(header.as_slice()).map_err(|_| HeaderError::Malformed)?;
         let content = self.payload;
         Ok(SDSRecord {
@@ -55,7 +43,7 @@ impl EncryptedSdsMessage {
         self.payload
     }
 
-    /// The same sealed header over another payload.
+    /// The same encrypted header over another payload.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_payload(self, payload: impl Into<Bytes>) -> Self {
         Self {
@@ -190,7 +178,7 @@ mod tests {
         ];
         assert_eq!(header, expected);
         let keys = ReliabilityKeys::for_test(1, 1..=1);
-        let message = EncryptedSdsMessage::seal(record.clone(), &keys).unwrap();
-        assert_eq!(message.open(&keys).unwrap(), record);
+        let message = EncryptedSdsMessage::encrypt(record.clone(), &keys).unwrap();
+        assert_eq!(message.decrypt(&keys).unwrap(), record);
     }
 }

@@ -150,7 +150,7 @@ impl GroupV3Convo {
         let join =
             StagedWelcome::build_from_welcome(&cx.mls_provider, &group_join_config(), welcome)
                 .map_err(ChatError::generic)?;
-        // A longer one would make every sealed header too big to send.
+        // A longer one would make every encrypted header too big to send.
         let group_id_len = join
             .processed_welcome()
             .unverified_group_info()

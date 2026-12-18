@@ -139,7 +139,7 @@ fn groupv3_junk_under_a_real_message_id_does_not_replace_the_message() {
     });
 }
 
-/// Pax, a member, reseals junk under Saro's real header. Raya must drop it on the message id
+/// Pax, a member, re-encrypts junk under Saro's real header. Raya must drop it on the message id
 /// and still get Saro's message, once.
 #[test]
 fn groupv3_member_junk_under_a_real_message_id_does_not_replace_the_message() {
@@ -186,10 +186,10 @@ fn groupv3_member_junk_under_a_real_message_id_does_not_replace_the_message() {
 }
 
 /// Saro, alone in the group, sends a message nobody acknowledges, then adds Raya and Pax. Its
-/// resends keep the header sealed at the epoch it was sent in, so Pax, who joins two epochs
-/// later, cannot open it.
+/// resends keep the header encrypted under the key of the epoch it was sent in, so Pax, who joins
+/// two epochs later, cannot decrypt it.
 #[test]
-fn groupv3_a_resend_keeps_the_seal_of_the_epoch_it_was_sent_in() {
+fn groupv3_a_resend_keeps_the_key_of_the_epoch_it_was_sent_in() {
     const PAX: usize = 2;
     let opened = OpenedHeaders::default();
     let record = opened.clone();
@@ -244,7 +244,7 @@ fn groupv3_a_resend_keeps_the_seal_of_the_epoch_it_was_sent_in() {
     }
     assert!(
         copies >= 1,
-        "saro resent the message under its first seal after pax joined"
+        "saro resent the message as first sent after pax joined"
     );
     let pax = harness.client(PAX).signer_key();
     assert!(
@@ -252,12 +252,12 @@ fn groupv3_a_resend_keeps_the_seal_of_the_epoch_it_was_sent_in() {
             .borrow()
             .iter()
             .any(|(who, id)| *who == pax && *id == hi),
-        "pax opened a header sealed before it joined"
+        "pax decrypted a header encrypted before it joined"
     );
 }
 
 /// Raya's delivery service names Saro's message with an 8 KiB id. Raya must not copy it into her
-/// own headers, or none of her later messages would seal.
+/// own headers, or none of her later messages would encrypt.
 #[test]
 fn groupv3_an_oversized_delivery_id_does_not_stop_later_sends() {
     let mut harness = TestHarness::<2>::new(|_, _| {});
@@ -809,7 +809,7 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
 }
 
 #[test]
-fn groupv3_sds_header_is_sealed_on_the_wire() {
+fn groupv3_sds_header_is_encrypted_on_the_wire() {
     let mut harness = TestHarness::<2>::new(|_, _| {});
     let convo_id = create_group(&mut harness);
     let mut wire = harness.saro().ds().new_consumer();
