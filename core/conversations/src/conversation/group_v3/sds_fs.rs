@@ -208,7 +208,10 @@ impl ReliabilityKeys {
         group_epoch: u64,
     ) -> Result<Extension, ReliabilityKeyError> {
         let first_epoch = group_epoch;
-        let keys = (first_epoch..=first_epoch + LAG)
+        let last_epoch = first_epoch
+            .checked_add(LAG)
+            .ok_or(ReliabilityKeyError::EpochOverflow(first_epoch))?;
+        let keys = (first_epoch..=last_epoch)
             .map(|e| {
                 self.keys
                     .get(&e)
@@ -360,6 +363,16 @@ mod tests {
         assert!(matches!(
             keys.joiner_extension(11),
             Err(ReliabilityKeyError::KeyNotFound(15))
+        ));
+    }
+
+    #[test]
+    fn the_joiner_extension_near_the_last_epoch_is_refused() {
+        let epoch = u64::MAX - LAG + 1;
+        let keys = keys_at(epoch, epoch..=u64::MAX);
+        assert!(matches!(
+            keys.joiner_extension(epoch),
+            Err(ReliabilityKeyError::EpochOverflow(e)) if e == epoch
         ));
     }
 
