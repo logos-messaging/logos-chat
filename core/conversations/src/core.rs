@@ -289,6 +289,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
     }
 
+    /// Requests a conversation to initiate the repair process. If the convo is healthy, there may be no
+    /// action to take. Follow progress with [`Self::convo_status`].
+    pub fn group_repair(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        // TODO: move to processing in the convo once statemachine lands
+        self.request_readd(convo_id, false).map(|_| ())
+    }
+
     /// Ask a forked group to re-add us. Returns how many requests went out: 0
     /// when no branch outranks the others, no other member vouched for it, or
     /// we no longer remember our state at its epoch. Repeating it asks the
