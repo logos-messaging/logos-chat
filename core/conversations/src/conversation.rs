@@ -162,6 +162,16 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
         ))
     }
 
+    /// The message in the envelope `data` with junk for content, its header decrypted and
+    /// re-encrypted under our key, as a member who saw it could send.
+    #[cfg(feature = "test-support")]
+    fn forge_content(&self, _data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Forge content".into(),
+        ))
+    }
+
     /// Remove and add `signer` in one commit, unasked, as an attacker could.
     #[cfg(feature = "test-support")]
     fn force_readd(

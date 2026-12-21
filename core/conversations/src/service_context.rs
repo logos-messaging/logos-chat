@@ -113,11 +113,6 @@ impl<S: ExternalServices> ServiceContext<S> {
             record: None,
         }
     }
-
-    /// The context of one transaction on the conversation whose scope `kv` is.
-    pub(crate) fn in_transaction<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> TxContext<'a, S> {
-        TxContext { services: self, kv }
-    }
 }
 
 /// What one operation on a conversation works with: the services, and its scope in the store, which
@@ -147,12 +142,29 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
     ) -> Result<T, ChatError> {
         let tx = KvTransaction::begin(self.store)?;
         let kv = tx.scope(self.namespace, self.convo_id);
-        let value = op(&mut self.services.in_transaction(kv))?;
+        let value = op(&mut TxContext {
+            services: self.services,
+            kv,
+        })?;
         if let Some(type_name) = self.record.take() {
             ConversationList::new(&tx).insert(self.convo_id, type_name)?;
         }
         tx.commit()?;
         Ok(value)
+    }
+
+    /// Runs `op`, which only reads, in a transaction over the conversation's scope, and drops it. A
+    /// load goes through here, so it works on a store that refuses a commit.
+    pub(crate) fn read<T>(
+        &mut self,
+        op: impl FnOnce(&mut TxContext<'_, S>) -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let tx = KvTransaction::begin(self.store)?;
+        let kv = tx.scope(self.namespace, self.convo_id);
+        op(&mut TxContext {
+            services: self.services,
+            kv,
+        })
     }
 }
 

@@ -108,39 +108,45 @@ impl GroupV1Convo {
 
     // Constructs a new conversation upon receiving a MlsWelcome message.
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut TxContext<'_, S>,
+        cx: &mut ConvoContext<'_, S>,
         processed: ProcessedWelcome,
     ) -> Result<Self, ChatError> {
-        let provider = cx.mls();
-        let mls_group = processed
-            .into_staged_welcome(&provider, None)
-            .map_err(ChatError::generic)?
-            .into_group(&provider)
-            .map_err(ChatError::generic)?;
+        cx.transaction(|cx| {
+            // State no conversation lists, such as a group a restart left behind, is not ours.
+            cx.kv.clear()?;
+            let provider = cx.mls();
+            let mls_group = processed
+                .into_staged_welcome(&provider, None)
+                .map_err(ChatError::generic)?
+                .into_group(&provider)
+                .map_err(ChatError::generic)?;
 
-        let convo_id = hex::encode(mls_group.group_id().as_slice());
-        Self::subscribe(&mut cx.services.ds, &convo_id)?;
+            let convo_id = hex::encode(mls_group.group_id().as_slice());
+            Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
-        Ok(Self {
-            mls_group,
-            convo_id,
-            outbound_msgs: VecDeque::new(),
+            Ok(Self {
+                mls_group,
+                convo_id,
+                outbound_msgs: VecDeque::new(),
+            })
         })
     }
 
-    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
-        let convo_id = cx.convo_id().to_string();
-        let group_id = group_id_for(&convo_id)?;
-        let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
-            .map_err(ChatError::generic)?
-            .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
+    pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
+        cx.read(|cx| {
+            let convo_id = cx.convo_id().to_string();
+            let group_id = group_id_for(&convo_id)?;
+            let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
+                .map_err(ChatError::generic)?
+                .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
 
-        Self::subscribe(&mut cx.services.ds, &convo_id)?;
+            Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
-        Ok(GroupV1Convo {
-            mls_group,
-            convo_id,
-            outbound_msgs: VecDeque::new(),
+            Ok(GroupV1Convo {
+                mls_group,
+                convo_id,
+                outbound_msgs: VecDeque::new(),
+            })
         })
     }
 

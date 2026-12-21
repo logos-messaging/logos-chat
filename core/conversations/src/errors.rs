@@ -121,4 +121,6 @@ pub enum SendError {
     MlsMessageError(#[from] MlsMessageError),
     #[error("sds: {0}")]
     Sds(#[from] sds::Error),
+    #[error("encrypting the sds header: {0}")]
+    EncryptHeader(String),
 }

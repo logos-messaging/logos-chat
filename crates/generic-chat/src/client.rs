@@ -271,6 +271,15 @@ where
         self.core.lock().convo_status(convo_id).map_err(Into::into)
     }
 
+    /// Asks the conversation to start a repair, typically on
+    /// [`Event::ConversationStatusChanged`] with [`ConvoStatus::NeedsRepair`]. If the
+    /// conversation is healthy, there may be nothing to do. Follow progress with
+    /// [`Self::conversation_status`]; [`Event::ConversationRejoined`] follows once the repair
+    /// lands.
+    pub fn repair_conversation(&mut self, convo_id: &str) -> Result<(), ClientError> {
+        self.core.lock().group_repair(convo_id).map_err(Into::into)
+    }
+
     /// Ask a forked group to re-add this member, typically on
     /// [`Event::ConversationStatusChanged`] with [`ConvoStatus::NeedsRepair`]. Returns how many
     /// requests went out: 0 when no other branch outranks ours.

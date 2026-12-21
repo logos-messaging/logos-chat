@@ -296,6 +296,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
     }
 
+    /// Requests a conversation to initiate the repair process. If the convo is healthy, there may be no
+    /// action to take. Follow progress with [`Self::convo_status`].
+    pub fn group_repair(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        // TODO: move to processing in the convo once statemachine lands
+        self.request_readd(convo_id, false).map(|_| ())
+    }
+
     /// Ask a forked group to re-add us. Returns how many requests went out: 0
     /// when no branch outranks the others, no other member vouched for it, or
     /// we no longer remember our state at its epoch. Repeating it asks the
@@ -322,6 +329,20 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             (ConvoTypeOwned::Group(group_convo), mut cx) => {
                 group_convo.force_readd(&mut cx, signer)
             }
+            _ => Err(ChatError::NoConvo(convo_id.to_string())),
+        }
+    }
+
+    /// The GroupV3 message in the envelope `data` with junk for content, its header re-encrypted
+    /// under this client's key, as a member could send.
+    #[cfg(feature = "test-support")]
+    pub fn group_forge_content(
+        &self,
+        convo_id: &str,
+        data: &[u8],
+    ) -> Result<crate::AddressedEnvelope, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => group_convo.forge_content(data),
             _ => Err(ChatError::NoConvo(convo_id.to_string())),
         }
     }
@@ -486,7 +507,8 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// either loaded this session or persisted in the store. Broader than
     /// [`Self::can_send`] — a conversation can be received from yet not sent to.
     pub fn can_receive(&self, convo_id: &str) -> bool {
-        self.cached_convos.contains_key(convo_id) || self.is_listed(convo_id).unwrap_or(false)
+        self.cached_convos.contains_key(convo_id)
+            || Self::is_listed(&self.store, convo_id).unwrap_or(false)
     }
 
     pub fn take_missing_messages(&self) -> Vec<MissingMessage> {
@@ -526,7 +548,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             c if self.additional_convo_ids.contains_key(&c) => {
                 self.dispatch_additional(&c, &env.payload).map(Into::into)
             }
-            c if self.is_listed(&c)? => self
+            c if Self::is_listed(&self.store, &c)? => self
                 .dispatch_to_convo(&c, &env.payload, delivery_info)
                 .map(Into::into),
             _ => Ok(PayloadOutcome::Empty),
@@ -539,14 +561,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let additional = &self.additional_convo_ids;
         let store = &self.store;
         let held = |convo_id: &str| cached.get(convo_id).map(|scoped| scoped.namespace);
-        let admit = |tx: &KvTransaction<'_>, convo: &dyn GroupConvo<S>, replaces: bool| {
-            Self::refuse_listed(cached, additional, tx, convo.id(), replaces)?;
-            // Core loads only GroupV1 from a record, so only GroupV1 gets one.
-            if !replaces && convo.type_name() == GroupV1Convo::TYPE_NAME {
-                Self::record(tx, GroupV1Convo::TYPE_NAME, convo.id())?;
-            }
-            Ok(())
-        };
+        let admit = |convo_id: &str| Self::refuse_listed(cached, additional, store, convo_id);
         if let Some(Joined {
             convo,
             class,
@@ -668,20 +683,18 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo.wakeup(&mut cx)
     }
 
-    /// Refuses a join for a conversation this client lists, unless the join replaces it. A
-    /// conversation listed only by its record is not held, so its join starts from a cleared scope,
-    /// and the refusal drops the transaction that cleared it.
+    /// Refuses a join for a conversation this client lists. Asked before the join writes anything,
+    /// and not for a join that replaces a held conversation.
     fn refuse_listed(
         cached: &HashMap<String, ScopedConvo<S>>,
         additional: &HashMap<ConversationId, (ConversationId, PayloadTag)>,
-        tx: &KvTransaction<'_>,
+        store: &S::CS,
         convo_id: &str,
-        replaces: bool,
     ) -> Result<(), ChatError> {
         let listed = cached.contains_key(convo_id)
             || additional.contains_key(convo_id)
-            || ConversationList::new(tx).contains(convo_id)?;
-        if listed && !replaces {
+            || Self::is_listed(store, convo_id)?;
+        if listed {
             return Err(ChatError::generic(
                 "a welcome for a conversation this client already lists",
             ));
@@ -689,19 +702,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         Ok(())
     }
 
-    /// Lists a conversation under its type's name, on the transaction writing its state.
-    fn record(
-        tx: &KvTransaction<'_>,
-        type_name: &'static str,
-        convo_id: &str,
-    ) -> Result<(), ChatError> {
-        ConversationList::new(tx).insert(convo_id, type_name)?;
-        Ok(())
-    }
-
     /// Whether `convo_id` has a record, read on a transaction of its own.
-    fn is_listed(&self, convo_id: &str) -> Result<bool, ChatError> {
-        let tx = KvTransaction::begin(&self.store)?;
+    fn is_listed(store: &S::CS, convo_id: &str) -> Result<bool, ChatError> {
+        let tx = KvTransaction::begin(store)?;
         Ok(ConversationList::new(&tx).contains(convo_id)?)
     }
 
@@ -788,16 +791,16 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         store: &S::CS,
         convo_id: &str,
     ) -> Result<ScopedConvo<S>, ChatError> {
-        // Only reads, so the transaction is dropped.
+        // Only reads, so the transaction is dropped, before the conversation opens its own.
         let tx = KvTransaction::begin(store)?;
         let type_name = ConversationList::new(&tx)
             .type_name(convo_id)?
             .ok_or_else(|| ChatError::NoConvo(convo_id.into()))?;
+        drop(tx);
         match type_name.as_str() {
             GroupV1Convo::TYPE_NAME => {
                 let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
-                let kv = tx.scope(namespace, convo_id);
-                let convo = GroupV1Convo::load(&mut cx.in_transaction(kv))?;
+                let convo = GroupV1Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
                 Ok(ScopedConvo {
                     namespace,
                     convo: ConvoTypeOwned::Group(Box::new(convo)),

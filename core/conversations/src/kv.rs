@@ -66,4 +66,9 @@ impl<'a> ScopedKvStore<'a> {
     pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), StorageError> {
         self.tx.delete_prefix(&self.scope, prefix)
     }
+
+    /// Deletes every key in the scope.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        self.tx.delete_scope(&self.scope)
+    }
 }

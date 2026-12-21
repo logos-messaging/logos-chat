@@ -3,8 +3,8 @@ mod mls_provider;
 
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::errors::SendError;
-use crate::kv::{KvTransaction, ScopedKvStore};
-use crate::storage::{Namespace, Scope};
+use crate::kv::KvTransaction;
+use crate::storage::{KvStore, Namespace};
 use chat_proto::logoschat::envelope::EnvelopeV1;
 use de_mls::protos::de_mls::messages::v1::MemberWelcome;
 use openmls::prelude::tls_codec::Serialize;
@@ -112,33 +112,6 @@ pub fn create_invite_v3(
     })
 }
 
-/// The scope a welcome for `convo_id` joins into. A conversation core holds keeps its namespace.
-/// Any other join starts from an empty scope under `fresh`, so state no held conversation uses,
-/// such as a group a restart left behind, can't pass for a group the join replaces.
-fn join_scope<'a>(
-    tx: &'a KvTransaction<'_>,
-    held: &dyn Fn(&str) -> Option<Namespace>,
-    fresh: Namespace,
-    convo_id: &'a str,
-) -> Result<(Namespace, ScopedKvStore<'a>), ChatError> {
-    let namespace = match held(convo_id) {
-        Some(namespace) => namespace,
-        None => {
-            tx.delete_scope(&Scope {
-                ns: fresh,
-                instance: convo_id,
-            })?;
-            fresh
-        }
-    };
-    Ok((namespace, tx.scope(namespace, convo_id)))
-}
-
-/// Core's say on a join, on the transaction the join lands in: it gets the joined conversation and
-/// whether it replaces one held.
-pub(crate) type Admit<'a, S> =
-    dyn Fn(&KvTransaction<'_>, &dyn GroupConvo<S>, bool) -> Result<(), ChatError> + 'a;
-
 /// A conversation an InboxV2 invite admitted this installation to.
 pub(crate) struct Joined<S: ExternalServices> {
     pub(crate) convo: Box<dyn GroupConvo<S>>,
@@ -207,16 +180,19 @@ impl InboxV2 {
     /// type implies: `InviteType::GroupV1` carries the pairwise DirectV1 welcome,
     /// so it is `Dm`; `InviteType::GroupV2` is a real group.
     ///
+    /// InboxV2 opens a welcome with its key package in a transaction of its own, and the
+    /// conversation then joins in one it opens itself.
+    ///
     /// `held` names the namespace of a conversation this installation already holds under an id,
-    /// so a re-add joins in the scope of the conversation it replaces. `admit` may refuse the
-    /// join, which then lands nothing.
+    /// so a re-add joins in the scope of the conversation it replaces. `admit` gets the id of the
+    /// conversation any other welcome names, and may refuse the join before it writes anything.
     #[instrument(name = "inboxV2.handle_frame", skip_all, fields(user_id = %service_ctx.mls_identity.display_name()))]
     pub fn handle_frame<S: ExternalServices>(
         &self,
         service_ctx: &mut ServiceContext<S>,
         store: &S::CS,
         held: &dyn Fn(&str) -> Option<Namespace>,
-        admit: &Admit<'_, S>,
+        admit: &dyn Fn(&str) -> Result<(), ChatError>,
         payload_bytes: &[u8],
     ) -> Result<Option<Joined<S>>, ChatError> {
         // On a broadcast transport the inbox address also receives traffic
@@ -230,16 +206,13 @@ impl InboxV2 {
             return Ok(None);
         };
 
-        let tx = KvTransaction::begin(store)?;
         match payload {
             InviteType::GroupV1(inv) => {
-                let (convo, namespace) = self.handle_heavy_invite(service_ctx, &tx, held, inv)?;
-                admit(&tx, &convo, false)?;
-                tx.commit()?;
+                let convo = self.handle_heavy_invite(service_ctx, store, admit, inv)?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Dm,
-                    namespace,
+                    namespace: Namespace::new(GroupV1Convo::TYPE_NAME),
                     replaces: false,
                 }))
             }
@@ -247,10 +220,10 @@ impl InboxV2 {
                 info!("Process WelcomeMessage");
                 let mw =
                     MemberWelcome::decode(welcome_bytes.as_slice()).map_err(ChatError::generic)?;
-                let convo =
-                    GroupV2Convo::new_from_welcome(service_ctx, self.key_packages(&tx), &mw)?;
-                admit(&tx, &convo, false)?;
-                tx.commit()?;
+                let convo = self.with_key_packages(store, |key_packages| {
+                    GroupV2Convo::new_from_welcome(service_ctx, key_packages, &mw)
+                })?;
+                admit(convo.id())?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Group,
@@ -265,24 +238,23 @@ impl InboxV2 {
                     message_id: invite.commit_message_id,
                     lamport_timestamp: invite.commit_lamport_timestamp,
                 };
-                let processed =
-                    GroupV3Convo::process_welcome(service_ctx, self.key_packages(&tx), welcome)?;
+                let processed = self.with_key_packages(store, |key_packages| {
+                    GroupV3Convo::process_welcome(service_ctx, key_packages, welcome)
+                })?;
                 let convo_id = convo_id_for(processed.unverified_group_info().group_id());
-                let (namespace, kv) = join_scope(
-                    &tx,
-                    held,
-                    Namespace::new(GroupV3Convo::TYPE_NAME),
-                    &convo_id,
-                )?;
-                let (mut convo, replaces) = GroupV3Convo::new_from_welcome(
-                    &mut service_ctx.in_transaction(kv),
+                // A conversation core holds keeps its namespace, and the welcome must replace it.
+                let held = held(&convo_id);
+                let replaces = held.is_some();
+                if !replaces {
+                    admit(&convo_id)?;
+                }
+                let namespace = held.unwrap_or(Namespace::new(GroupV3Convo::TYPE_NAME));
+                let convo = GroupV3Convo::new_from_welcome(
+                    &mut service_ctx.for_convo(store, namespace, &convo_id),
                     processed,
                     start,
+                    replaces,
                 )?;
-                admit(&tx, &convo, replaces)?;
-                tx.commit()?;
-                // The join queued its beacon.
-                convo.publish_queued(service_ctx);
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Group,
@@ -298,13 +270,25 @@ impl InboxV2 {
         KeyPackages::for_signer(tx, &self.signer_id)
     }
 
+    /// Runs `op` on this installation's key packages, in a transaction of InboxV2's own.
+    fn with_key_packages<T>(
+        &self,
+        store: &impl KvStore,
+        op: impl FnOnce(KeyPackages<'_>) -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let tx = KvTransaction::begin(store)?;
+        let value = op(self.key_packages(&tx))?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     fn handle_heavy_invite<S: ExternalServices>(
         &self,
         cx: &mut ServiceContext<S>,
-        tx: &KvTransaction<'_>,
-        held: &dyn Fn(&str) -> Option<Namespace>,
+        store: &S::CS,
+        admit: &dyn Fn(&str) -> Result<(), ChatError>,
         invite: GroupV1HeavyInvite,
-    ) -> Result<(GroupV1Convo, Namespace), ChatError> {
+    ) -> Result<GroupV1Convo, ChatError> {
         let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(invite.welcome_bytes.as_slice())?;
 
         let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
@@ -314,14 +298,17 @@ impl InboxV2 {
             ));
         };
 
-        let processed = GroupV1Convo::process_welcome(cx, self.key_packages(tx), welcome)?;
+        let processed = self.with_key_packages(store, |key_packages| {
+            GroupV1Convo::process_welcome(cx, key_packages, welcome)
+        })?;
         let convo_id = convo_id_for(processed.unverified_group_info().group_id());
-        let (namespace, kv) =
-            join_scope(tx, held, Namespace::new(GroupV1Convo::TYPE_NAME), &convo_id)?;
-        Ok((
-            GroupV1Convo::new_from_welcome(&mut cx.in_transaction(kv), processed)?,
-            namespace,
-        ))
+        admit(&convo_id)?;
+        let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
+        // Core loads only GroupV1 from a record, so only GroupV1 gets one.
+        let mut cx = cx
+            .for_convo(store, namespace, &convo_id)
+            .recording(GroupV1Convo::TYPE_NAME);
+        GroupV1Convo::new_from_welcome(&mut cx, processed)
     }
 
     pub(crate) fn parse_heavy_welcome(welcome_bytes: &[u8]) -> Result<Welcome, ChatError> {
