@@ -101,7 +101,7 @@ The registry is a throwaway testnet helper; v0.3 replaces it with a
 |------|---------|-------------|
 | `--transport <kind>` | `logos-delivery` | Transport to use (`logos-delivery` or `file`) |
 | `--data <dir>` | `tmp/chat-cli-data` | Data directory (UI state and default SQLite path) |
-| `--db <path>` | `<data>/<name>.db` | SQLite file for persistent identity |
+| `--db <path>` | `<data>/<name>.db` | Encrypted SQLite file for your conversations |
 | `--preset <name>` | `logos.test` | logos-delivery network preset |
 | `--port <n>` | `60000` | TCP port for the embedded logos-delivery node |
 | `--registry-url <url>` | *(unset)* | Use the HTTP-backed [keypackage-registry](https://github.com/logos-messaging/chat-store) at this URL instead of the in-memory registry |
@@ -130,7 +130,7 @@ All data lives under `tmp/chat-cli-data/` by default (override with `--data`):
 
 | Path | Contents |
 |------|----------|
-| `<name>.db` | SQLite — identity keys, ratchet state, chat metadata (encrypted) |
+| `<name>.db` | SQLite (encrypted): your conversations and their state; with `--transport file`, also your installation |
 | `<name>_state.json` | UI state — message history, active chat |
 | `transport/<name>/` | Inbox directory watched for incoming messages (file transport only) |
 

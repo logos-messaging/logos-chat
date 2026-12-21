@@ -174,14 +174,7 @@ pub fn open_with_transport<T: Transport + Clone>(
 
     // The store comes first: which installation this client runs as is a question only the
     // store can answer, and the client is built from the answer.
-    let storage = match config.identity_mode {
-        IdentityMode::Ephemeral => StorageConfig::InMemory,
-        IdentityMode::LoadOrCreate => StorageConfig::EncryptedWithKey {
-            path: config.db_path,
-            key: config.db_key,
-        },
-    };
-    let mut store = SqliteStore::new(storage)?;
+    let mut store = SqliteStore::new(storage(config.identity_mode, config.db_path, config.db_key))?;
 
     let installation = open_installation(&mut store, auth.clone(), config.identity_mode)?;
 
@@ -194,6 +187,14 @@ pub fn open_with_transport<T: Transport + Clone>(
         builder = builder.group_v2_config(group_v2);
     }
     builder.build()
+}
+
+/// The store `mode` asks for: the encrypted database at `path`, or memory for an ephemeral client.
+fn storage(mode: IdentityMode, path: String, key: DbKey) -> StorageConfig {
+    match mode {
+        IdentityMode::Ephemeral => StorageConfig::InMemory,
+        IdentityMode::LoadOrCreate => StorageConfig::EncryptedWithKey { path, key },
+    }
 }
 
 /// The installation this store belongs to, per `mode`.
@@ -225,6 +226,9 @@ type ClientType = ChatClient<
     SqliteStore,
 >;
 
+/// Open a client on the Logos stack for `installation`, which the caller keeps, starting an
+/// embedded logos-delivery node as the transport. Its store is `config`'s encrypted database, or
+/// memory under [`IdentityMode::Ephemeral`].
 pub fn client_with(
     installation: Installation,
     config: LogosConfig,
@@ -241,7 +245,7 @@ pub fn client_with(
     // Auth uses the same server as registry for the time being
     let auth = HttpAuthClient::new(config.registry_url);
 
-    let store = SqliteStore::new(StorageConfig::InMemory)?;
+    let store = SqliteStore::new(storage(config.identity_mode, config.db_path, config.db_key))?;
 
     let demls_config = GroupV2Config {
         voting_delay: std::time::Duration::from_millis(50),
