@@ -133,7 +133,7 @@ impl GroupV1Convo {
     }
 
     pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
-        cx.transaction(|cx| {
+        cx.read(|cx| {
             let convo_id = cx.convo_id().to_string();
             let group_id = group_id_for(&convo_id)?;
             let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)

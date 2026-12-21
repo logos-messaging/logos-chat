@@ -154,6 +154,20 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
         }
         Ok(value)
     }
+
+    /// Runs `op`, which only reads, in a transaction over the conversation's scope, and drops it. A
+    /// load goes through here, so it works on a store that refuses a commit.
+    pub(crate) fn read<T>(
+        &mut self,
+        op: impl FnOnce(&mut TxContext<'_, S>) -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let tx = KvTransaction::begin(&*self.store)?;
+        let kv = tx.scope(self.namespace, self.convo_id);
+        op(&mut TxContext {
+            services: self.services,
+            kv,
+        })
+    }
 }
 
 /// What a conversation works with inside one of its transactions: the services, and its scope in
