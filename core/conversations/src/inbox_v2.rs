@@ -245,16 +245,14 @@ impl InboxV2 {
                 // A conversation core holds keeps its namespace, and the welcome must replace it.
                 let held = held(&convo_id);
                 let replaces = held.is_some();
+                let namespace = held.unwrap_or(Namespace::new(GroupV3Convo::TYPE_NAME));
+                let mut cx = service_ctx.for_convo(store, namespace, &convo_id);
+                // A replaced conversation keeps its record.
                 if !replaces {
                     admit(&convo_id)?;
+                    cx = cx.recording(GroupV3Convo::TYPE_NAME);
                 }
-                let namespace = held.unwrap_or(Namespace::new(GroupV3Convo::TYPE_NAME));
-                let convo = GroupV3Convo::new_from_welcome(
-                    &mut service_ctx.for_convo(store, namespace, &convo_id),
-                    processed,
-                    start,
-                    replaces,
-                )?;
+                let convo = GroupV3Convo::new_from_welcome(&mut cx, processed, start, replaces)?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Group,
@@ -304,7 +302,6 @@ impl InboxV2 {
         let convo_id = convo_id_for(processed.unverified_group_info().group_id());
         admit(&convo_id)?;
         let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
-        // Core loads only GroupV1 from a record, so only GroupV1 gets one.
         let mut cx = cx
             .for_convo(store, namespace, &convo_id)
             .recording(GroupV1Convo::TYPE_NAME);
