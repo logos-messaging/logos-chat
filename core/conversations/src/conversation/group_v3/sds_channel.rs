@@ -235,6 +235,7 @@ impl SdsChannel {
                     message_id,
                     missing_dependencies,
                     buffered_dependencies,
+                    ..
                 } => {
                     // SDS buffers only the message that just arrived.
                     if let Some(packet) = arriving.take() {
@@ -252,6 +253,16 @@ impl SdsChannel {
                             .map(DeliveryMsgId::from),
                     );
                 }
+                // A sync is never buffered, so this is the only report of what it shows missing.
+                Event::SyncNamesMissing {
+                    missing_dependencies,
+                    ..
+                } => to_fetch.extend(
+                    missing_dependencies
+                        .into_iter()
+                        .filter_map(|entry| entry.retrieval_hint)
+                        .map(DeliveryMsgId::from),
+                ),
                 Event::MessageIgnored { message_id, reason } => {
                     observations.push(debug_events::sds_ignored(message_id, reason))
                 }
