@@ -132,19 +132,21 @@ impl GroupV1Convo {
         })
     }
 
-    pub fn load<S: ExternalServices>(cx: &mut TxContext<'_, S>) -> Result<Self, ChatError> {
-        let convo_id = cx.convo_id().to_string();
-        let group_id = group_id_for(&convo_id)?;
-        let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
-            .map_err(ChatError::generic)?
-            .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
+    pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
+        cx.transaction(|cx| {
+            let convo_id = cx.convo_id().to_string();
+            let group_id = group_id_for(&convo_id)?;
+            let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
+                .map_err(ChatError::generic)?
+                .ok_or_else(|| ChatError::NoConvo("mls group not found".into()))?;
 
-        Self::subscribe(&mut cx.services.ds, &convo_id)?;
+            Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
-        Ok(GroupV1Convo {
-            mls_group,
-            convo_id,
-            outbound_msgs: VecDeque::new(),
+            Ok(GroupV1Convo {
+                mls_group,
+                convo_id,
+                outbound_msgs: VecDeque::new(),
+            })
         })
     }
 

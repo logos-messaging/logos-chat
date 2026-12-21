@@ -112,11 +112,6 @@ impl<S: ExternalServices> ServiceContext<S> {
             record: None,
         }
     }
-
-    /// The context of one transaction on the conversation whose scope `kv` is.
-    pub(crate) fn in_transaction<'a>(&'a mut self, kv: ScopedKvStore<'a>) -> TxContext<'a, S> {
-        TxContext { services: self, kv }
-    }
 }
 
 /// What one operation on a conversation works with: the services, and its scope in the store, which
@@ -146,7 +141,10 @@ impl<S: ExternalServices> ConvoContext<'_, S> {
     ) -> Result<T, ChatError> {
         let tx = KvTransaction::begin(&*self.store)?;
         let kv = tx.scope(self.namespace, self.convo_id);
-        let value = op(&mut self.services.in_transaction(kv))?;
+        let value = op(&mut TxContext {
+            services: self.services,
+            kv,
+        })?;
         tx.commit()?;
         if let Some(type_name) = self.record.take() {
             self.store.save_conversation(&ConversationMeta {

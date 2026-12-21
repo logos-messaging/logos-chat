@@ -5,7 +5,6 @@ use crate::conversation::{
     GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag,
 };
 use crate::identity::{AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef};
-use crate::kv::KvTransaction;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use crate::storage::{ConversationMeta, ConversationStore, Namespace};
@@ -763,7 +762,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let scoped = match self.cached_convos.get_mut(convo_id) {
             Some(scoped) => scoped,
             None => {
-                loaded = Self::load_convo(&mut self.services, &self.store, convo_id)?;
+                loaded = Self::load_convo(&mut self.services, &mut self.store, convo_id)?;
                 &mut loaded
             }
         };
@@ -783,17 +782,14 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// stores.
     fn load_convo(
         cx: &mut ServiceContext<S>,
-        store: &S::CS,
+        store: &mut S::CS,
         convo_id: &str,
     ) -> Result<ScopedConvo<S>, ChatError> {
         let record = Self::load_conversation_meta(store, convo_id)?;
         match record.convo_type.as_str() {
             GroupV1Convo::TYPE_NAME => {
                 let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
-                // Only reads, so the transaction is dropped.
-                let tx = KvTransaction::begin(store)?;
-                let kv = tx.scope(namespace, convo_id);
-                let convo = GroupV1Convo::load(&mut cx.in_transaction(kv))?;
+                let convo = GroupV1Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
                 Ok(ScopedConvo {
                     namespace,
                     convo: ConvoTypeOwned::Group(Box::new(convo)),
