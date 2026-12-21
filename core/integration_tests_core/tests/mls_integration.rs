@@ -122,17 +122,19 @@ fn every_conversation_is_listed_after_a_restart() {
         group_v1.clone(),
         direct_v1.clone(),
         group_v2,
-        group_v3,
-        direct_v2,
+        group_v3.clone(),
+        direct_v2.clone(),
     ];
     created.sort();
     assert_eq!(listed, created);
     assert_eq!(
         harness.saro().list_sendable_conversations().unwrap().len(),
-        2
+        4
     );
     assert!(harness.saro().can_send(&group_v1));
     assert!(harness.saro().can_send(&direct_v1));
+    assert!(harness.saro().can_send(&group_v3));
+    assert!(harness.saro().can_send(&direct_v2));
 }
 
 /// A store written before GroupV1's MLS state moved into it lists GroupV1 conversations with no

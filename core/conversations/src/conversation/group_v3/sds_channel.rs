@@ -62,11 +62,7 @@ impl SdsChannel {
         start: Option<StartPoint>,
         keys: ReliabilityKeys,
     ) -> Result<Self, ChatError> {
-        // The signer, not the account: two installations of one account would drop each other's
-        // messages as their own.
-        let mut config = Config::new(cx.mls_identity.signer_key().to_string(), convo_id);
-        config.repair = None;
-        config.start = start.clone();
+        let config = Self::config(cx, convo_id, start.clone());
         Ok(Self {
             channel: Channel::with_storage(config, ScopedLog::default())
                 .map_err(ChatError::generic)?,
@@ -75,6 +71,37 @@ impl SdsChannel {
             keys,
             sent: HashMap::new(),
         })
+    }
+
+    /// The channel [`Self::store`] last wrote into the group's scope.
+    pub(super) fn load<S: ExternalServices>(
+        cx: &ServiceContext<S>,
+        kv: ScopedKvStore<'_>,
+        convo_id: &str,
+    ) -> Result<Self, ChatError> {
+        let (start, state) = sds_store::load_channel(kv)?;
+        let config = Self::config(cx, convo_id, start.clone());
+        Ok(Self {
+            channel: Channel::restore(config, ScopedLog::load(kv)?, state)
+                .map_err(ChatError::generic)?,
+            start,
+            convo_id: convo_id.to_owned(),
+            keys: sds_store::load_keys(kv)?,
+            sent: sds_store::load_sent(kv)?,
+        })
+    }
+
+    fn config<S: ExternalServices>(
+        cx: &ServiceContext<S>,
+        convo_id: &str,
+        start: Option<StartPoint>,
+    ) -> Config {
+        // The signer, not the account: two installations of one account would drop each other's
+        // messages as their own.
+        let mut config = Config::new(cx.mls_identity.signer_key().to_string(), convo_id);
+        config.repair = None;
+        config.start = start;
+        config
     }
 
     /// Writes the channel into the group's scope: the log entries that changed, and the rest

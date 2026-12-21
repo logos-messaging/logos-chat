@@ -67,6 +67,11 @@ impl InnerWakeupService {
         }));
     }
 
+    fn forget(&mut self, client_index: usize) {
+        self.pending
+            .retain(|Reverse(w)| w.client_index != client_index);
+    }
+
     fn get_expired(&mut self) -> Vec<WakeupRecord> {
         trace!("Get Expired");
         let mut fired = vec![];
@@ -127,6 +132,11 @@ impl TestWakeupService {
             .iter()
             .filter(|Reverse(w)| w.client_index == client_index && w.convo_id == convo_id)
             .count()
+    }
+
+    /// Drops the wakeups `client_index` asked for, as a restart of that client does.
+    pub fn forget(&self, client_index: usize) {
+        self.inner.borrow_mut().forget(client_index);
     }
 
     // Returns the ConvoIDs that triggered in order

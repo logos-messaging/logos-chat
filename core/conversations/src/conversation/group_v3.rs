@@ -22,6 +22,7 @@ mod sds_fs;
 mod sds_store;
 mod sealed;
 mod send;
+mod state_store;
 mod sync_state;
 mod trace;
 
@@ -228,6 +229,22 @@ impl GroupV3Convo {
         // The join queued its beacon.
         convo.publish_queued(cx.services);
         Ok(convo)
+    }
+
+    /// Rebuilds the group from its scope, as its last transaction left it. Subscribes to nothing
+    /// and arms no tick: a group reloaded in this process keeps both, and core starts one it opens
+    /// with [`Self::init`].
+    pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
+        cx.read(|cx| {
+            let convo_id = cx.convo_id().to_string();
+            let group_id =
+                GroupId::from_slice(&hex::decode(&convo_id).map_err(ChatError::generic)?);
+            let mls_group = MlsGroup::load(&MlsAdapter::Convo(cx.kv), &group_id)
+                .map_err(ChatError::generic)?
+                .ok_or_else(|| ChatError::NoConvo(convo_id.clone()))?;
+            let channel = SdsChannel::load(cx.services, cx.kv, &convo_id)?;
+            state_store::load(cx.services, cx.kv, mls_group, channel)
+        })
     }
 
     fn initialize_group<S: ExternalServices>(
@@ -470,7 +487,12 @@ fn forget_held_group(
 }
 
 impl GroupV3Convo {
-    fn init<S: ExternalServices>(&self, cx: &mut ServiceContext<S>) -> Result<(), ChatError> {
+    /// Subscribes to the group's address and arms its tick, once per process: a group replaced or
+    /// reloaded in it keeps both.
+    pub(crate) fn init<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+    ) -> Result<(), ChatError> {
         // Configure the delivery service to listen for the required delivery addresses.
         cx.ds
             .subscribe(&delivery_address_from_id(&self.convo_id))
@@ -487,7 +509,8 @@ impl GroupV3Convo {
     /// Writes what the group keeps outside OpenMLS into its scope. Every transaction ends with it,
     /// so the scope holds the group as the transaction left it.
     fn store(&mut self, kv: ScopedKvStore<'_>) -> Result<(), ChatError> {
-        self.channel.store(kv)
+        self.channel.store(kv)?;
+        state_store::store(kv, self)
     }
 
     /// Reports the status once it differs from what the app last heard.
