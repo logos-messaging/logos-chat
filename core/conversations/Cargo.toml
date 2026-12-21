@@ -21,6 +21,7 @@ crypto = { workspace = true }
 # External dependencies (sorted)
 alloy = "2.0"
 base64 = "0.22"
+chacha20poly1305 = "0.10.1"
 chat-proto = { workspace = true }
 de-mls = { git = "https://github.com/vacp2p/de-mls", rev = "4d85a02" }
 hashgraph-like-consensus = "0.6.0"
@@ -34,7 +35,7 @@ rand = "0.9"
 # sds's tick takes a rand 0.10 RNG.
 rand_0_10 = { package = "rand", version = "0.10" }
 rand_core = { version = "0.6" }
-sds = { git = "https://github.com/logos-messaging/sds-rs", rev = "5c50a1a6ee1500df02f2b376cfd404f89f3d5b52" }
+sds = { git = "https://github.com/logos-messaging/sds-rs", rev = "12251e695c9c637d52dfb8f878330e6e68e4dc7c" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.17"

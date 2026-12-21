@@ -18,6 +18,7 @@ pub mod inspect;
 mod payloads;
 mod readd;
 mod sds_channel;
+mod sds_fs;
 mod sealed;
 mod send;
 mod sync_state;
@@ -63,7 +64,8 @@ use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::{EncryptedSdsMessage, EpochData};
-use self::sds_channel::{SDS_TICK_INTERVAL, SdsChannel};
+use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
+use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::send::Outgoing;
 use self::sync_state::SyncState;
 use self::sync_state::SyncTracker;
@@ -176,7 +178,21 @@ impl GroupV3Convo {
                 cx.kv.clear()?;
             }
             let provider = cx.mls();
-            let staged = JoinBuilder::new(&provider, processed)
+            let join = JoinBuilder::new(&provider, processed);
+            // Read before `build` consumes the builder. Unverified until `build` succeeds, and
+            // `for_joiner` checks the epoch against the built group.
+            let group_info = join.processed_welcome().unverified_group_info();
+            // A longer one would make every encrypted header too big to send.
+            let group_id_len = group_info.group_id().as_slice().len();
+            if group_id_len > MAX_GROUP_ID_LEN {
+                return Err(ChatError::generic(format!(
+                    "group id of {group_id_len} bytes, longer than {MAX_GROUP_ID_LEN}"
+                )));
+            }
+            let carried =
+                WelcomeKeys::from_group_info(group_info.extensions(), group_info.epoch().as_u64())
+                    .map_err(ChatError::generic)?;
+            let staged = join
                 .replace_old_group()
                 .build()
                 .map_err(ChatError::generic)?;
@@ -187,8 +203,10 @@ impl GroupV3Convo {
                 ));
             }
             let mls_group = staged.into_group(&provider).map_err(ChatError::generic)?;
+            let keys = ReliabilityKeys::for_joiner(&mls_group, &cx.services.crypto, carried)
+                .map_err(ChatError::generic)?;
 
-            let mut convo = Self::from_group(cx.services, mls_group, Some(start))?;
+            let mut convo = Self::from_group(cx.services, mls_group, Some(start), keys)?;
             Span::current().record("convo", display(ConvoId(&convo.convo_id)));
             trace::epoch(&convo);
 
@@ -216,7 +234,9 @@ impl GroupV3Convo {
     ) -> Result<Self, ChatError> {
         // Create MlsGroup
         let mls_group = create_group(cx, name, desc)?;
-        let convo = Self::from_group(cx.services, mls_group, None)?;
+        let keys = ReliabilityKeys::genesis(&mls_group, &cx.services.crypto)
+            .map_err(ChatError::generic)?;
+        let convo = Self::from_group(cx.services, mls_group, None, keys)?;
         Span::current().record("convo", display(ConvoId(&convo.convo_id)));
         trace::epoch(&convo);
 
@@ -268,14 +288,41 @@ impl GroupV3Convo {
             return Ok(None);
         }
 
-        let (commit_msg, welcome, _) = self
+        // `add_members`, built by hand so the Welcome's GroupInfo can carry extensions. The builder
+        // skips `add_members`' state check, and would replace a pending commit.
+        if self.mls_group.pending_commit().is_some() {
+            return Err(ChatError::generic(
+                "cannot add members: a commit is pending",
+            ));
+        }
+        if !self.mls_group.is_active() {
+            return Err(ChatError::generic(
+                "cannot add members: not a member of this group",
+            ));
+        }
+        let joiner_keys = self.channel.joiner_keys_extension(&self.mls_group)?;
+        let bundle = self
             .mls_group
-            .add_members(
-                &cx.mls(),
+            .commit_builder()
+            .propose_adds(key_packages.iter().cloned())
+            .force_self_update(true)
+            .load_psks(&MlsAdapter::Convo(cx.kv))
+            .map_err(ChatError::generic)?
+            .create_group_info_with_extensions([joiner_keys])
+            .map_err(ChatError::generic)?
+            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
+            .create_group_info(false)
+            .build(
+                &cx.services.crypto,
+                &cx.services.crypto,
                 &cx.services.mls_identity,
-                key_packages.as_slice(),
+                |_| true,
             )
+            .map_err(ChatError::generic)?
+            .stage_commit(&cx.mls())
             .map_err(ChatError::generic)?;
+        let (commit_msg, welcome, _) = bundle.into_messages();
+        let welcome = welcome.ok_or_else(|| ChatError::generic("an add produced no Welcome"))?;
 
         // Commit sent prior to deferring, as the `StartPoint` must be known prior to creating invites
         let commit = self.send_pending_commit(cx, commit_msg)?;
@@ -297,9 +344,10 @@ impl GroupV3Convo {
         cx: &ServiceContext<S>,
         mls_group: MlsGroup,
         start: Option<StartPoint>,
+        keys: ReliabilityKeys,
     ) -> Result<Self, ChatError> {
         let convo_id = hex::encode(mls_group.group_id().as_slice());
-        let channel = SdsChannel::new(cx, &convo_id, start)?;
+        let channel = SdsChannel::new(cx, &convo_id, start, keys)?;
         Ok(Self {
             epoch_data: EpochData::from_group(&mls_group),
             convo_id,
@@ -448,6 +496,7 @@ impl GroupV3Convo {
 impl GroupV3Convo {
     /// Call after merging any commit, ours or a peer's.
     fn enter_epoch<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+        self.channel.advance_keys(cx, &self.mls_group);
         self.sync.enter_epoch();
         self.beacons
             .enter_epoch(cx, &self.mls_group, &self.convo_id);
@@ -567,6 +616,13 @@ where
     ) -> Result<(), ChatError> {
         let forced = cx.transaction(|cx| GroupV3Convo::force_readd(self, cx, signer));
         self.publish_landed(cx.services, forced)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn forge_content(&self, data: &[u8]) -> Result<crate::AddressedEnvelope, ChatError> {
+        let envelope = crate::proto::EnvelopeV1::decode(data).map_err(ChatError::generic)?;
+        let message = EncryptedSdsMessage::decode(envelope.payload.as_ref())?;
+        self.channel.forge_content(message)
     }
 }
 

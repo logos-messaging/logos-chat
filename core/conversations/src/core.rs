@@ -298,6 +298,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         }
     }
 
+    /// Requests a conversation to initiate the repair process. If the convo is healthy, there may be no
+    /// action to take. Follow progress with [`Self::convo_status`].
+    pub fn group_repair(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        // TODO: move to processing in the convo once statemachine lands
+        self.request_readd(convo_id, false).map(|_| ())
+    }
+
     /// Ask a forked group to re-add us. Returns how many requests went out: 0
     /// when no branch outranks the others, no other member vouched for it, or
     /// we no longer remember our state at its epoch. Repeating it asks the
@@ -324,6 +331,20 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             (ConvoTypeOwned::Group(group_convo), mut cx) => {
                 group_convo.force_readd(&mut cx, signer)
             }
+            _ => Err(ChatError::NoConvo(convo_id.to_string())),
+        }
+    }
+
+    /// The GroupV3 message in the envelope `data` with junk for content, its header re-encrypted
+    /// under this client's key, as a member could send.
+    #[cfg(feature = "test-support")]
+    pub fn group_forge_content(
+        &self,
+        convo_id: &str,
+        data: &[u8],
+    ) -> Result<crate::AddressedEnvelope, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => group_convo.forge_content(data),
             _ => Err(ChatError::NoConvo(convo_id.to_string())),
         }
     }

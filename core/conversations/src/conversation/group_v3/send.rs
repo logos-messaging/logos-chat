@@ -1,5 +1,5 @@
 use openmls::framing::MlsMessageOut;
-use sds::{SDSRecord, StartPoint};
+use sds::StartPoint;
 use tracing::warn;
 
 use crate::errors::SendError;
@@ -9,14 +9,16 @@ use crate::{
     MessageId,
 };
 
-use super::payloads::{GroupV3External, GroupV3FrameType, GroupV3Header, GroupV3Packet};
+use super::payloads::{
+    EncryptedSdsMessage, GroupV3External, GroupV3FrameType, GroupV3Header, GroupV3Packet,
+};
 use super::{Frame, GroupV3Convo, delivery_address_from_id, recovery_convo_id, trace};
 
 /// A frame waiting for the transaction holding its state to land.
 pub(super) enum Outgoing {
-    /// A record SDS logged, whose message takes the id the delivery service returns as its
+    /// A message SDS logged, with its id. It takes the id the delivery service returns as its
     /// retrieval hint.
-    Logged(SDSRecord),
+    Logged(String, EncryptedSdsMessage),
     /// A frame nothing tracks once it is out, such as a sync or a welcome.
     Plain(AddressedEnvelope),
 }
@@ -74,8 +76,8 @@ impl GroupV3Convo {
         let header = GroupV3Header::new(cx.mls_identity.signer_key(), &self.epoch_data);
         let packet = GroupV3Packet::from_mls_message(header, mls_msg)?;
 
-        let (start, record) = self.channel.send(cx, packet)?;
-        self.outbox.push(Outgoing::Logged(record));
+        let (start, message) = self.channel.send(cx, packet)?;
+        self.outbox.push(message);
         Ok(start)
     }
 
@@ -99,7 +101,9 @@ impl GroupV3Convo {
     pub(super) fn publish_queued<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         for frame in std::mem::take(&mut self.outbox) {
             let published = match frame {
-                Outgoing::Logged(record) => self.channel.publish_record(cx, record),
+                Outgoing::Logged(message_id, message) => {
+                    self.channel.publish_record(cx, &message_id, message)
+                }
                 Outgoing::Plain(env) => Self::publish_envelope(cx, env),
             };
             if let Err(e) = published {
