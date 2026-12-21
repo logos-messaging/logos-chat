@@ -1,9 +1,7 @@
 use chat_sqlite::{SqliteStore, StorageConfig};
 use components::EphemeralRegistry;
 use crossbeam_channel::Receiver;
-use libchat::{
-    AuthService, ChatError, ConversationStore, GroupV2Config, KvStore, RegistrationService,
-};
+use libchat::{AuthService, ChatError, GroupV2Config, KvStore, RegistrationService};
 
 use crate::Transport;
 use crate::client::ChatClient;
@@ -118,7 +116,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: KvStore + ConversationStore + Send + 'static,
+    S: KvStore + Send + 'static,
 {
     pub fn build(self) -> Built<T, R, A, S> {
         ChatClient::new(
@@ -174,7 +172,7 @@ impl<T, A, S> ChatClientBuilder<T, Unset, A, S>
 where
     T: Transport + Send + 'static,
     A: AuthService + Send + 'static,
-    S: KvStore + ConversationStore + Send + 'static,
+    S: KvStore + Send + 'static,
 {
     pub fn build(self) -> Built<T, EphemeralRegistry, A, S> {
         ChatClient::new(

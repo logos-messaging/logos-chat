@@ -17,10 +17,9 @@ pub use members::{AuthenticatedSigner, Signer};
 // Re-export types callers need to interact with ChatClient.
 pub use chat_sqlite::{DbKey, SqliteStore, StorageConfig};
 pub use libchat::{
-    AddressedEnvelope, AuthService, ConversationClass, ConversationId, ConversationStore,
-    ConvoMetadata, ConvoStatus, DeliveryInfo, DeliveryMsgId, DeliveryService, GroupV2Config,
-    IdentityProvider, IdentityStore, KvStore, MessageId, PublishReceipt, PublishedId,
-    RegistrationService, StorageError,
+    AddressedEnvelope, AuthService, ConversationClass, ConversationId, ConvoMetadata, ConvoStatus,
+    DeliveryInfo, DeliveryMsgId, DeliveryService, GroupV2Config, IdentityProvider, IdentityStore,
+    KvStore, MessageId, PublishReceipt, PublishedId, RegistrationService, StorageError,
 };
 #[cfg(feature = "debug-data")]
 pub use libchat::{DebugData, DebugEvent, IgnoreReason, LossReason, SdsDependency};

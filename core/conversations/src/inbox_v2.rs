@@ -112,9 +112,6 @@ pub fn create_invite_v3(
     })
 }
 
-/// Core's check on the id of the conversation a welcome names. An `Err` refuses the join.
-pub(crate) type Admit<'a, CS> = &'a dyn Fn(&CS, &str) -> Result<(), ChatError>;
-
 /// A conversation an InboxV2 invite admitted this installation to.
 pub(crate) struct Joined<S: ExternalServices> {
     pub(crate) convo: Box<dyn GroupConvo<S>>,
@@ -193,9 +190,9 @@ impl InboxV2 {
     pub fn handle_frame<S: ExternalServices>(
         &self,
         service_ctx: &mut ServiceContext<S>,
-        store: &mut S::CS,
+        store: &S::CS,
         held: &dyn Fn(&str) -> Option<Namespace>,
-        admit: Admit<'_, S::CS>,
+        admit: &dyn Fn(&str) -> Result<(), ChatError>,
         payload_bytes: &[u8],
     ) -> Result<Option<Joined<S>>, ChatError> {
         // On a broadcast transport the inbox address also receives traffic
@@ -226,7 +223,7 @@ impl InboxV2 {
                 let convo = self.with_key_packages(store, |key_packages| {
                     GroupV2Convo::new_from_welcome(service_ctx, key_packages, &mw)
                 })?;
-                admit(store, convo.id())?;
+                admit(convo.id())?;
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Group,
@@ -249,7 +246,7 @@ impl InboxV2 {
                 let held = held(&convo_id);
                 let replaces = held.is_some();
                 if !replaces {
-                    admit(store, &convo_id)?;
+                    admit(&convo_id)?;
                 }
                 let namespace = held.unwrap_or(Namespace::new(GroupV3Convo::TYPE_NAME));
                 let convo = GroupV3Convo::new_from_welcome(
@@ -288,8 +285,8 @@ impl InboxV2 {
     fn handle_heavy_invite<S: ExternalServices>(
         &self,
         cx: &mut ServiceContext<S>,
-        store: &mut S::CS,
-        admit: Admit<'_, S::CS>,
+        store: &S::CS,
+        admit: &dyn Fn(&str) -> Result<(), ChatError>,
         invite: GroupV1HeavyInvite,
     ) -> Result<GroupV1Convo, ChatError> {
         let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(invite.welcome_bytes.as_slice())?;
@@ -305,9 +302,13 @@ impl InboxV2 {
             GroupV1Convo::process_welcome(cx, key_packages, welcome)
         })?;
         let convo_id = convo_id_for(processed.unverified_group_info().group_id());
-        admit(store, &convo_id)?;
+        admit(&convo_id)?;
         let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
-        GroupV1Convo::new_from_welcome(&mut cx.for_convo(store, namespace, &convo_id), processed)
+        // Core loads only GroupV1 from a record, so only GroupV1 gets one.
+        let mut cx = cx
+            .for_convo(store, namespace, &convo_id)
+            .recording(GroupV1Convo::TYPE_NAME);
+        GroupV1Convo::new_from_welcome(&mut cx, processed)
     }
 
     pub(crate) fn parse_heavy_welcome(welcome_bytes: &[u8]) -> Result<Welcome, ChatError> {
