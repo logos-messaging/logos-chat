@@ -542,20 +542,22 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     fn dispatch_to_inbox2(&mut self, payload: &[u8]) -> Result<PayloadOutcome, ChatError> {
         let cached = &self.cached_convos;
         let additional = &self.additional_convo_ids;
-        let store = &self.store;
         let held = |convo_id: &str| cached.get(convo_id).map(|scoped| scoped.namespace);
-        let admit = |convo_id: &str, replaces: bool| {
-            Self::refuse_listed(cached, additional, store, convo_id, replaces)
+        let admit = |store: &S::CS, convo_id: &str| {
+            Self::refuse_listed(cached, additional, store, convo_id)
         };
         if let Some(Joined {
             convo,
             class,
             namespace,
             replaces,
-        }) = self
-            .pq_inbox
-            .handle_frame(&mut self.services, store, &held, &admit, payload)?
-        {
+        }) = self.pq_inbox.handle_frame(
+            &mut self.services,
+            &mut self.store,
+            &held,
+            &admit,
+            payload,
+        )? {
             let convo_id = convo.id().to_string();
             // Cache convos created by InboxV2
             let convo = match class {
@@ -672,20 +674,18 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         convo.wakeup(&mut cx)
     }
 
-    /// Refuses a join for a conversation this client lists, unless the join replaces it. A
-    /// conversation listed only by its record is not held, so its join starts from a cleared scope,
-    /// and the refusal drops the transaction that cleared it.
+    /// Refuses a join for a conversation this client lists. Asked before the join writes anything,
+    /// and not for a join that replaces a held conversation.
     fn refuse_listed(
         cached: &HashMap<String, ScopedConvo<S>>,
         additional: &HashMap<ConversationId, (ConversationId, PayloadTag)>,
         store: &S::CS,
         convo_id: &str,
-        replaces: bool,
     ) -> Result<(), ChatError> {
         let listed = cached.contains_key(convo_id)
             || additional.contains_key(convo_id)
             || store.has_conversation(convo_id)?;
-        if listed && !replaces {
+        if listed {
             return Err(ChatError::generic(
                 "a welcome for a conversation this client already lists",
             ));

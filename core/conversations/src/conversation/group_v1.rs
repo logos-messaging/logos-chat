@@ -108,23 +108,27 @@ impl GroupV1Convo {
 
     // Constructs a new conversation upon receiving a MlsWelcome message.
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut TxContext<'_, S>,
+        cx: &mut ConvoContext<'_, S>,
         processed: ProcessedWelcome,
     ) -> Result<Self, ChatError> {
-        let provider = cx.mls();
-        let mls_group = processed
-            .into_staged_welcome(&provider, None)
-            .map_err(ChatError::generic)?
-            .into_group(&provider)
-            .map_err(ChatError::generic)?;
+        cx.transaction(|cx| {
+            // State no conversation lists, such as a group a restart left behind, is not ours.
+            cx.kv.clear()?;
+            let provider = cx.mls();
+            let mls_group = processed
+                .into_staged_welcome(&provider, None)
+                .map_err(ChatError::generic)?
+                .into_group(&provider)
+                .map_err(ChatError::generic)?;
 
-        let convo_id = hex::encode(mls_group.group_id().as_slice());
-        Self::subscribe(&mut cx.services.ds, &convo_id)?;
+            let convo_id = hex::encode(mls_group.group_id().as_slice());
+            Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
-        Ok(Self {
-            mls_group,
-            convo_id,
-            outbound_msgs: VecDeque::new(),
+            Ok(Self {
+                mls_group,
+                convo_id,
+                outbound_msgs: VecDeque::new(),
+            })
         })
     }
 

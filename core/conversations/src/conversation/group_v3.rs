@@ -159,38 +159,54 @@ impl GroupV3Convo {
         .map_err(ChatError::generic)
     }
 
-    /// Joins the group a processed Welcome names into `cx.kv`, starting our SDS channel at `start`,
-    /// the commit that added us. Also returns whether it replaced a group we held: one we were
-    /// removed from, or one a re-add we asked for answers.
+    /// Joins the group a processed Welcome names, starting our SDS channel at `start`, the commit
+    /// that added us. With `replace`, the Welcome must replace the group the scope holds: one we
+    /// were removed from, or one a re-add we asked for answers. Any other join starts from an empty
+    /// scope, so state no conversation lists, such as a group a restart left behind, can't pass for
+    /// a group the join replaces.
     #[instrument(name = "groupv3.new_from_welcome", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new_from_welcome<S: ExternalServices>(
-        cx: &mut TxContext<'_, S>,
+        cx: &mut ConvoContext<'_, S>,
         processed: ProcessedWelcome,
         start: StartPoint,
-    ) -> Result<(Self, bool), ChatError> {
-        let provider = cx.mls();
-        let staged = JoinBuilder::new(&provider, processed)
-            .replace_old_group()
-            .build()
-            .map_err(ChatError::generic)?;
-        let held = held_group_to_replace(cx, &staged)?;
-        let mls_group = staged.into_group(&provider).map_err(ChatError::generic)?;
+        replace: bool,
+    ) -> Result<Self, ChatError> {
+        let mut convo = cx.transaction(|cx| {
+            if !replace {
+                cx.kv.clear()?;
+            }
+            let provider = cx.mls();
+            let staged = JoinBuilder::new(&provider, processed)
+                .replace_old_group()
+                .build()
+                .map_err(ChatError::generic)?;
+            let held = held_group_to_replace(cx, &staged)?;
+            if replace && held.is_none() {
+                return Err(ChatError::generic(
+                    "a Welcome for a conversation we hold, with no group to replace",
+                ));
+            }
+            let mls_group = staged.into_group(&provider).map_err(ChatError::generic)?;
 
-        let mut convo = Self::from_group(cx.services, mls_group, Some(start))?;
-        Span::current().record("convo", display(ConvoId(&convo.convo_id)));
-        trace::epoch(&convo);
+            let mut convo = Self::from_group(cx.services, mls_group, Some(start))?;
+            Span::current().record("convo", display(ConvoId(&convo.convo_id)));
+            trace::epoch(&convo);
 
-        // A replaced group's subscription and tick carry over.
-        if held.is_none() {
-            convo.init(cx.services)?;
-        }
-        if let Some(held) = &held {
-            forget_held_group(cx.kv, held, &convo.mls_group)?;
-            cx.services.readd_pending.remove(&convo.convo_id);
-            info!(convo = %convo.convo_id, "a Welcome replaced a group we held");
-        }
-        convo.enter_epoch(cx.services);
-        Ok((convo, held.is_some()))
+            // A replaced group's subscription and tick carry over.
+            if held.is_none() {
+                convo.init(cx.services)?;
+            }
+            if let Some(held) = &held {
+                forget_held_group(cx.kv, held, &convo.mls_group)?;
+                cx.services.readd_pending.remove(&convo.convo_id);
+                info!(convo = %convo.convo_id, "a Welcome replaced a group we held");
+            }
+            convo.enter_epoch(cx.services);
+            Ok(convo)
+        })?;
+        // The join queued its beacon.
+        convo.publish_queued(cx.services);
+        Ok(convo)
     }
 
     fn initialize_group<S: ExternalServices>(
