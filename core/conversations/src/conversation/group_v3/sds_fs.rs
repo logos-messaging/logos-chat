@@ -33,6 +33,7 @@ use openmls::messages::group_info::GroupInfo;
 use openmls_traits::crypto::OpenMlsCrypto;
 use prost::Message;
 use prost::bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::conversation::mls_extensions::SDS_KEYS_EXTENSION_TYPE;
@@ -318,6 +319,41 @@ impl ReliabilityKeys {
         let ahead = self.keys.range(self.epoch..);
         let behind = self.keys.range(..self.epoch);
         ahead.chain(behind).map(|(&e, key)| (e, key))
+    }
+}
+
+/// The keys as the group's scope holds them.
+#[derive(Serialize, Deserialize)]
+pub(super) struct StoredKeys {
+    epoch: u64,
+    keys: Vec<(u64, [u8; KEY_LEN])>,
+}
+
+impl Drop for StoredKeys {
+    fn drop(&mut self) {
+        self.keys.zeroize();
+    }
+}
+
+impl From<&ReliabilityKeys> for StoredKeys {
+    fn from(keys: &ReliabilityKeys) -> Self {
+        Self {
+            epoch: keys.epoch,
+            keys: keys.keys.iter().map(|(&e, key)| (e, **key)).collect(),
+        }
+    }
+}
+
+impl From<StoredKeys> for ReliabilityKeys {
+    fn from(stored: StoredKeys) -> Self {
+        Self {
+            epoch: stored.epoch,
+            keys: stored
+                .keys
+                .iter()
+                .map(|&(e, key)| (e, Zeroizing::new(key)))
+                .collect(),
+        }
     }
 }
 

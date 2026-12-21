@@ -19,6 +19,7 @@ mod payloads;
 mod readd;
 mod sds_channel;
 mod sds_fs;
+mod sds_store;
 mod sealed;
 mod send;
 mod sync_state;
@@ -140,6 +141,7 @@ impl GroupV3Convo {
         let mut convo = cx.transaction(|cx| {
             let mut convo = Self::initialize_group(cx, name, desc)?;
             convo.add_founding_signers(cx, signers)?;
+            convo.store(cx.kv)?;
             Ok(convo)
         })?;
         convo.publish_queued(cx.services);
@@ -220,6 +222,7 @@ impl GroupV3Convo {
                 info!(convo = %convo.convo_id, "a Welcome replaced a group we held");
             }
             convo.enter_epoch(cx.services);
+            convo.store(cx.kv)?;
             Ok(convo)
         })?;
         // The join queued its beacon.
@@ -481,6 +484,12 @@ impl GroupV3Convo {
         ConvoOutcome::empty(self.convo_id.clone())
     }
 
+    /// Writes what the group keeps outside OpenMLS into its scope. Every transaction ends with it,
+    /// so the scope holds the group as the transaction left it.
+    fn store(&mut self, kv: ScopedKvStore<'_>) -> Result<(), ChatError> {
+        self.channel.store(kv)
+    }
+
     /// Reports the status once it differs from what the app last heard.
     fn report_status(&mut self, outcome: &mut ConvoOutcome) {
         let status = self.sync.state().status();
@@ -558,10 +567,10 @@ where
         signers: &[SignerKey],
     ) -> Result<(), ChatError> {
         let added = cx.transaction(|cx| {
-            let Some(invites) = self.stage_add(cx, signers)? else {
-                return Ok(());
-            };
-            self.defer_pending_commit(cx.services, invites)
+            if let Some(invites) = self.stage_add(cx, signers)? {
+                self.defer_pending_commit(cx.services, invites)?;
+            }
+            self.store(cx.kv)
         });
         self.publish_landed(cx.services, added)
     }
@@ -595,7 +604,8 @@ where
                 .map_err(ChatError::generic)?;
 
             self.send_pending_commit(cx, commit_msg)?;
-            self.defer_pending_commit(cx.services, vec![])
+            self.defer_pending_commit(cx.services, vec![])?;
+            self.store(cx.kv)
         });
         self.publish_landed(cx.services, removed)
     }
@@ -614,7 +624,10 @@ where
         cx: &mut ConvoContext<'_, S>,
         signer: crate::SignerRef,
     ) -> Result<(), ChatError> {
-        let forced = cx.transaction(|cx| GroupV3Convo::force_readd(self, cx, signer));
+        let forced = cx.transaction(|cx| {
+            GroupV3Convo::force_readd(self, cx, signer)?;
+            self.store(cx.kv)
+        });
         self.publish_landed(cx.services, forced)
     }
 
@@ -637,7 +650,11 @@ where
         content: &[u8],
     ) -> Result<super::MessageId, ChatError> {
         let frame = Frame::from_content(content);
-        let sent = cx.transaction(|cx| self.send_frame(cx, frame).map_err(Into::into));
+        let sent = cx.transaction(|cx| {
+            let sent = self.send_frame(cx, frame)?;
+            self.store(cx.kv)?;
+            Ok(sent)
+        });
         self.publish_landed(cx.services, sent)
     }
 
@@ -658,6 +675,7 @@ where
                 ..self.default_outcome()
             };
             self.report_status(&mut outcome);
+            self.store(cx.kv)?;
             Ok(outcome)
         });
         self.publish_landed(cx.services, handled)
@@ -693,6 +711,7 @@ where
                 ..self.default_outcome()
             };
             self.report_status(&mut outcome);
+            self.store(cx.kv)?;
             Ok(outcome)
         });
         self.publish_landed(cx.services, woken)
@@ -722,6 +741,7 @@ where
                 let handled = cx.transaction(|cx| {
                     let mut outcome = self.receive_external(cx, payload)?;
                     self.report_status(&mut outcome);
+                    self.store(cx.kv)?;
                     Ok(outcome)
                 });
                 self.publish_landed(cx.services, handled)
