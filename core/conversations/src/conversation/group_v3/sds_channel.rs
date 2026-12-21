@@ -15,7 +15,8 @@ use crate::{
 
 use super::payloads::{EncryptedSdsMessage, GroupV3Packet, ReceivedGroupV3Packet, message_id_for};
 use super::sds_fs::ReliabilityKeys;
-use super::{GroupV3Convo, debug_events, delivery_address_from_id};
+use super::send::Outgoing;
+use super::{debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -28,7 +29,7 @@ const MAX_RETRIEVAL_HINT_LEN: usize = 256;
 /// channel id; ours are 16 bytes.
 pub(super) const MAX_GROUP_ID_LEN: usize = 32;
 
-/// GroupV3's packets over SDS: orders, resends and fetches them, and publishes what SDS sends.
+/// GroupV3's packets over SDS: orders, resends and fetches them, and hands back what SDS sends.
 pub(super) struct SdsChannel {
     channel: Channel,
     convo_id: ConversationId,
@@ -45,6 +46,8 @@ pub(super) struct SdsOutput {
     pub(super) buffered: Vec<ReceivedGroupV3Packet>,
     /// Messages SDS released, in order.
     pub(super) released: Vec<ReceivedGroupV3Packet>,
+    /// Messages SDS sends: resends, repairs and syncs.
+    pub(super) outgoing: Vec<Outgoing>,
     pub(super) observations: Vec<Observation>,
 }
 
@@ -74,7 +77,7 @@ impl SdsChannel {
         cx: &ServiceContext<S>,
         group: &MlsGroup,
     ) {
-        if let Err(e) = self.keys.advance(group, &cx.mls_provider) {
+        if let Err(e) = self.keys.advance(group, &cx.crypto) {
             warn!(convo = %self.convo_id, error = %e, "failed to advance the sds reliability keys");
         }
     }
@@ -89,13 +92,13 @@ impl SdsChannel {
             .map_err(ChatError::generic)
     }
 
-    /// Logs `packet` and publishes it, and returns its place in the channel. An error means it
-    /// will not reach anyone: SDS did not log it, or its header could not be encrypted.
+    /// Logs `packet`, and returns its place in the channel and the message to publish. An error
+    /// means it will not reach anyone: SDS did not log it, or its header could not be encrypted.
     pub(super) fn send<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &ServiceContext<S>,
         packet: GroupV3Packet,
-    ) -> Result<StartPoint, SendError> {
+    ) -> Result<(StartPoint, Outgoing), SendError> {
         let record = self
             .channel
             .send(packet.into_outgoing_message(), now_ms(cx))?;
@@ -108,11 +111,7 @@ impl SdsChannel {
         let message = EncryptedSdsMessage::encrypt(record, &self.keys)
             .map_err(|e| SendError::EncryptHeader(e.to_string()))?;
         self.sent.insert(message_id.clone(), message.clone());
-        // SDS resends a logged message, so a failed publish heals as a lost one does.
-        if let Err(e) = self.publish_record(cx, &message_id, message) {
-            warn!(convo = %self.convo_id, error = %e, "failed to publish sds record");
-        }
-        Ok(start)
+        Ok((start, Outgoing::Logged(message_id, message)))
     }
 
     /// Processes an inbout message with SDS.
@@ -184,8 +183,8 @@ impl SdsChannel {
             .map_err(ChatError::generic)
     }
 
-    /// Act on SDS events in order: a released or buffered message is handed back, a record is
-    /// published. A failure warns and moves on to the next event.
+    /// Act on SDS events in order: a released or buffered message, and a message SDS sends, are
+    /// handed back. A failure warns and moves on to the next event.
     /// What SDS reports missing is fetched in one ask, once every event is handled.
     fn handle_events<S: ExternalServices>(
         &mut self,
@@ -211,22 +210,20 @@ impl SdsChannel {
                 },
                 Event::Resend(record) => {
                     observations.push(debug_events::sds_resent(&record));
-                    if let Err(e) = self.republish(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to resend sds record");
-                    }
+                    output.outgoing.extend(self.as_first_sent(record));
                 }
                 // Repair is off. A repaired record would need its first encryption too.
-                Event::Repair(record) => {
-                    if let Err(e) = self.republish(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to repair sds record");
-                    }
-                }
+                Event::Repair(record) => output.outgoing.extend(self.as_first_sent(record)),
                 // SDS logs no sync message, so it has no hint to keep.
-                Event::Sync(record) => {
-                    if let Err(e) = self.publish_sync(cx, record) {
-                        warn!(convo = %self.convo_id, error = %e, "failed to publish sds sync");
+                Event::Sync(record) => match EncryptedSdsMessage::encrypt(record, &self.keys) {
+                    Ok(message) => {
+                        let env = message.into_envelope(self.convo_id.clone());
+                        output.outgoing.push(Outgoing::Plain(env));
                     }
-                }
+                    Err(e) => {
+                        warn!(convo = %self.convo_id, error = %e, "failed to encrypt sds sync");
+                    }
+                },
                 Event::MessageAcknowledged { message_id } => {
                     self.sent.remove(&message_id);
                     observations.push(Observation::Delivered(message_id))
@@ -298,18 +295,6 @@ impl SdsChannel {
         None
     }
 
-    /// Publishes a sync, which SDS does not log.
-    fn publish_sync<S: ExternalServices>(
-        &self,
-        cx: &mut ServiceContext<S>,
-        record: SDSRecord,
-    ) -> Result<(), SendError> {
-        let env = EncryptedSdsMessage::encrypt(record, &self.keys)
-            .map_err(|e| SendError::EncryptHeader(e.to_string()))?
-            .into_envelope(self.convo_id.clone());
-        GroupV3Convo::publish_envelope(cx, env)
-    }
-
     /// `message` with junk for content, its header decrypted and re-encrypted under our key.
     #[cfg(feature = "test-support")]
     pub(super) fn forge_content(
@@ -323,23 +308,20 @@ impl SdsChannel {
         Ok(message.into_envelope(self.convo_id.clone()))
     }
 
-    /// Publishes a record SDS logged again, exactly as first sent.
-    fn republish<S: ExternalServices>(
-        &mut self,
-        cx: &mut ServiceContext<S>,
-        record: SDSRecord,
-    ) -> Result<(), SendError> {
+    /// A record SDS sends again, exactly as first sent.
+    fn as_first_sent(&self, record: SDSRecord) -> Option<Outgoing> {
         let message_id = record.header.message_id;
-        let message = self.sent.get(&message_id).cloned().ok_or_else(|| {
-            SendError::EncryptHeader(format!("no sent copy kept for {message_id}"))
-        })?;
-        self.publish_record(cx, &message_id, message)
+        let Some(message) = self.sent.get(&message_id).cloned() else {
+            warn!(convo = %self.convo_id, %message_id, "no sent copy kept to send again");
+            return None;
+        };
+        Some(Outgoing::Logged(message_id, message))
     }
 
     /// Publishes a message SDS logged, and gives it the id the delivery service returned as its
     /// retrieval hint, which later histories name it by. An id the service reports later comes
     /// through `handle_delivery_report`.
-    fn publish_record<S: ExternalServices>(
+    pub(super) fn publish_record<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         message_id: &str,

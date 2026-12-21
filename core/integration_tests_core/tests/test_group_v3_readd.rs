@@ -582,6 +582,55 @@ fn removed_and_added_again(adder: usize) {
     h.process_until(|h| h.client(SARO).check(&convo, b"thanks"));
 }
 
+/// Raya, added back to the group, and Saro hear each other.
+fn hear_each_other(h: &mut TestHarness<3>, convo: &str) {
+    assert!(h.raya().can_send(convo));
+    h.saro().send_content(convo, b"welcome back").unwrap();
+    h.process_until(|h| h.raya().check(convo, b"welcome back"));
+    h.raya().send_content(convo, b"thanks").unwrap();
+    h.process_until(|h| h.saro().check(convo, b"thanks"));
+}
+
+/// Raya restarts while a member, so her group's state outlives the core that held it. Saro then
+/// removes her and adds her again, and her Welcome joins afresh.
+#[test]
+fn a_member_who_restarted_can_be_removed_and_added_again() {
+    const RAYA: usize = 1;
+    let (mut h, convo) = group_of_saro_and_raya();
+    let raya = h.raya().account();
+    h.restart(RAYA);
+
+    h.saro()
+        .group_remove_participants(&convo, std::slice::from_ref(&raya))
+        .unwrap();
+    settle(&mut h);
+    h.saro().group_add_participants(&convo, &[raya]).unwrap();
+    settle(&mut h);
+
+    hear_each_other(&mut h, &convo);
+}
+
+/// Raya applies her removal and restarts, then Saro adds her again. Her new core does not hold
+/// the group she was removed from, so her Welcome joins afresh rather than replacing it.
+#[test]
+fn a_removed_member_who_restarted_can_be_added_again() {
+    const RAYA: usize = 1;
+    let (mut h, convo) = group_of_saro_and_raya();
+    let raya = h.raya().account();
+    h.saro()
+        .group_remove_participants(&convo, std::slice::from_ref(&raya))
+        .unwrap();
+    settle(&mut h);
+    assert!(!h.raya().can_send(&convo), "Raya applied her removal");
+    h.tolerate_inbound_errors();
+    h.restart(RAYA);
+
+    h.saro().group_add_participants(&convo, &[raya]).unwrap();
+    settle(&mut h);
+
+    hear_each_other(&mut h, &convo);
+}
+
 #[test]
 fn a_removed_member_can_be_added_again() {
     removed_and_added_again(2);

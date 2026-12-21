@@ -30,7 +30,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use openmls::extensions::{Extension, Extensions, UnknownExtension};
 use openmls::group::MlsGroup;
 use openmls::messages::group_info::GroupInfo;
-use openmls_traits::OpenMlsProvider;
+use openmls_traits::crypto::OpenMlsCrypto;
 use prost::Message;
 use prost::bytes::Bytes;
 use zeroize::{Zeroize, Zeroizing};
@@ -179,13 +179,13 @@ impl ReliabilityKeys {
     /// them.
     pub(super) fn genesis(
         group: &MlsGroup,
-        provider: &impl OpenMlsProvider,
+        crypto: &impl OpenMlsCrypto,
     ) -> Result<Self, ReliabilityKeyError> {
         let epoch = group.epoch().as_u64();
         let mut keys: BTreeMap<u64, Key> = (epoch..epoch + LAG)
             .map(|e| (e, Zeroizing::new(rand::random())))
             .collect();
-        keys.insert(epoch + LAG, derive_key(group, provider)?);
+        keys.insert(epoch + LAG, derive_key(group, crypto)?);
         Ok(Self { epoch, keys })
     }
 
@@ -193,7 +193,7 @@ impl ReliabilityKeys {
     /// one.
     pub(super) fn for_joiner(
         group: &MlsGroup,
-        provider: &impl OpenMlsProvider,
+        crypto: &impl OpenMlsCrypto,
         carried: WelcomeKeys,
     ) -> Result<Self, ReliabilityKeyError> {
         let epoch = group.epoch().as_u64();
@@ -207,7 +207,7 @@ impl ReliabilityKeys {
             .checked_add(LAG)
             .ok_or(ReliabilityKeyError::EpochOverflow(epoch))?;
         let mut keys = carried.keys;
-        keys.insert(ahead, derive_key(group, provider)?);
+        keys.insert(ahead, derive_key(group, crypto)?);
         Ok(Self { epoch, keys })
     }
 
@@ -217,7 +217,7 @@ impl ReliabilityKeys {
     pub(super) fn advance(
         &mut self,
         group: &MlsGroup,
-        provider: &impl OpenMlsProvider,
+        crypto: &impl OpenMlsCrypto,
     ) -> Result<(), ReliabilityKeyError> {
         let epoch = group.epoch().as_u64();
         if epoch <= self.epoch || !group.is_active() {
@@ -226,7 +226,7 @@ impl ReliabilityKeys {
         let ahead = epoch
             .checked_add(LAG)
             .ok_or(ReliabilityKeyError::EpochOverflow(epoch))?;
-        let key = derive_key(group, provider)?;
+        let key = derive_key(group, crypto)?;
         self.keys.insert(ahead, key);
         // `epoch` is above `self.epoch`, so it is at least 1.
         self.keys.retain(|&e, _| e >= epoch - 1);
@@ -345,13 +345,10 @@ impl fmt::Debug for ReliabilityKeys {
 
 /// The key for `LAG` epochs after `group`'s. Uses the plain exporter: `safe_export_secret`
 /// ratchets per call, so members would disagree.
-fn derive_key(
-    group: &MlsGroup,
-    provider: &impl OpenMlsProvider,
-) -> Result<Key, ReliabilityKeyError> {
+fn derive_key(group: &MlsGroup, crypto: &impl OpenMlsCrypto) -> Result<Key, ReliabilityKeyError> {
     let secret = Zeroizing::new(
         group
-            .export_secret(provider.crypto(), EXPORTER_LABEL, &[], KEY_LEN)
+            .export_secret(crypto, EXPORTER_LABEL, &[], KEY_LEN)
             .map_err(|e| ReliabilityKeyError::Derive(e.to_string()))?,
     );
     let key: [u8; KEY_LEN] = secret
@@ -580,6 +577,7 @@ mod tests {
         };
         use openmls::prelude::StagedWelcome;
         use openmls::prelude::tls_codec::Deserialize as _;
+        use openmls_traits::OpenMlsProvider as _;
 
         use super::*;
         use crate::conversation::group_v3::external::tests::Member;
@@ -607,7 +605,7 @@ mod tests {
                 saro.credential(),
             )
             .expect("group");
-            let mut saro_keys = ReliabilityKeys::genesis(&group, &saro.p).expect("genesis");
+            let mut saro_keys = ReliabilityKeys::genesis(&group, saro.p.crypto()).expect("genesis");
             let exported = group
                 .export_secret(
                     saro.p.crypto(),
@@ -633,7 +631,9 @@ mod tests {
                 .expect("staged");
             let (_, welcome, _) = bundle.into_messages();
             group.merge_pending_commit(&saro.p).expect("merged");
-            saro_keys.advance(&group, &saro.p).expect("advanced");
+            saro_keys
+                .advance(&group, saro.p.crypto())
+                .expect("advanced");
 
             let MlsMessageBodyIn::Welcome(welcome) = parse(welcome.expect("a Welcome")) else {
                 panic!("a Welcome")
@@ -652,8 +652,8 @@ mod tests {
                 .expect("joined");
             let carried = WelcomeKeys::from_group_info(&extensions, pax_group.epoch().as_u64())
                 .expect("carried keys");
-            let mut pax_keys =
-                ReliabilityKeys::for_joiner(&pax_group, &pax.p, carried).expect("joiner keys");
+            let mut pax_keys = ReliabilityKeys::for_joiner(&pax_group, pax.p.crypto(), carried)
+                .expect("joiner keys");
             assert_eq!(held(&pax_keys), held(&saro_keys));
 
             let bundle = group
@@ -667,7 +667,9 @@ mod tests {
                 .expect("staged");
             let (commit, _, _) = bundle.into_messages();
             group.merge_pending_commit(&saro.p).expect("merged");
-            saro_keys.advance(&group, &saro.p).expect("advanced");
+            saro_keys
+                .advance(&group, saro.p.crypto())
+                .expect("advanced");
 
             let MlsMessageBodyIn::PrivateMessage(commit) = parse(commit) else {
                 panic!("a private commit")
@@ -682,7 +684,9 @@ mod tests {
             pax_group
                 .merge_staged_commit(&pax.p, *staged)
                 .expect("merged");
-            pax_keys.advance(&pax_group, &pax.p).expect("advanced");
+            pax_keys
+                .advance(&pax_group, pax.p.crypto())
+                .expect("advanced");
             assert_eq!(held(&pax_keys), held(&saro_keys));
             assert_eq!(held(&saro_keys).1.len() as u64, LAG + 2);
         }
@@ -731,7 +735,7 @@ mod tests {
             assert!(!pax_group.is_active());
 
             pax_keys
-                .advance(&pax_group, &pax.p)
+                .advance(&pax_group, pax.p.crypto())
                 .expect("no error once removed");
             assert_eq!(held(&pax_keys), before);
         }

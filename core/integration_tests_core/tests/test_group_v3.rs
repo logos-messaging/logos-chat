@@ -113,6 +113,23 @@ fn groupv3_resend_heals_a_lost_message() {
     assert_eq!(contents, [b"m1", b"m2"]);
 }
 
+/// Saro's store refuses the commit of his message, so the message stays off the wire.
+#[test]
+fn groupv3_a_send_whose_commit_fails_publishes_nothing() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    assert!(wire.poll().is_none(), "a frame went out before its commit");
+}
+
 #[test]
 fn groupv3_junk_under_a_real_message_id_does_not_replace_the_message() {
     let mut harness = TestHarness::<2>::new(|_, _| {});
@@ -806,6 +823,22 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
             .group_signers(&convo_id)
             .expect("raya signers"),
     );
+}
+
+/// Each member's MLS state lands in the store under the conversation's scope,
+/// and the key package Raya joined with stays under her signer.
+#[test]
+fn mls_state_is_stored_in_the_conversation_scope() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    for member in 0..2 {
+        assert!(!h.client(member).stored("GroupV3", &convo).is_empty());
+    }
+    let raya_signer = h.raya().signer_key().to_string();
+    assert!(!h.raya().stored("KeyPackages", &raya_signer).is_empty());
 }
 
 #[test]

@@ -1,16 +1,11 @@
 //! OpenMLS storage in a conversation's scope, and the provider that hands it to OpenMLS. Key
 //! packages have a scope of their own.
 
-// No conversation type uses this module yet.
-#![allow(dead_code, unused_imports)]
-
 mod format;
 mod key_packages;
 
 #[cfg(test)]
 mod tests;
-
-use std::sync::Arc;
 
 use crate::kv::ScopedKvStore;
 use crate::storage::StorageError;
@@ -49,28 +44,26 @@ const PSK: &str = "psk";
 ///
 /// The keys leave out the group id. The conversation's scope already identifies the group.
 ///
-/// Each variant holds only the stores one kind of operation needs. Using a store the variant does
+/// Each variant holds only the store one kind of operation needs. Using a store the variant does
 /// not hold returns an error.
 pub(crate) enum MlsAdapter<'a> {
     /// A group operation. It never creates or uses a key package.
     Convo(ScopedKvStore<'a>),
     /// Creating a key package, or reading a welcome before its conversation exists.
     KeyPackages(KeyPackages<'a>),
-    /// Joining a group in one call: reads the key package and writes the new group.
-    Join(ScopedKvStore<'a>, KeyPackages<'a>),
 }
 
 impl<'a> MlsAdapter<'a> {
     fn convo(&self) -> Result<ScopedKvStore<'a>, MlsStorageError> {
         match self {
-            Self::Convo(convo) | Self::Join(convo, _) => Ok(*convo),
+            Self::Convo(convo) => Ok(*convo),
             Self::KeyPackages(_) => Err(MlsStorageError::Unscoped("mls group state")),
         }
     }
 
     fn key_packages(&self) -> Result<KeyPackages<'a>, MlsStorageError> {
         match self {
-            Self::KeyPackages(key_packages) | Self::Join(_, key_packages) => Ok(*key_packages),
+            Self::KeyPackages(key_packages) => Ok(*key_packages),
             Self::Convo(_) => Err(MlsStorageError::Unscoped("mls key packages")),
         }
     }
@@ -700,15 +693,15 @@ pub(crate) enum MlsStorageError {
     MissingProposal,
 }
 
-/// The OpenMLS provider for one operation. Its MLS state goes into the store, and lands when the
-/// operation's transaction commits.
+/// The OpenMLS provider for one transaction. Its MLS state goes into the store, and lands when that
+/// transaction commits.
 pub(crate) struct MlsPersistentPqProvider<'a> {
-    crypto: Arc<LibcruxCryptoProvider>,
+    crypto: &'a LibcruxCryptoProvider,
     storage: MlsAdapter<'a>,
 }
 
 impl<'a> MlsPersistentPqProvider<'a> {
-    pub(crate) fn new(crypto: Arc<LibcruxCryptoProvider>, storage: MlsAdapter<'a>) -> Self {
+    pub(crate) fn new(crypto: &'a LibcruxCryptoProvider, storage: MlsAdapter<'a>) -> Self {
         Self { crypto, storage }
     }
 }
@@ -723,10 +716,10 @@ impl<'a> OpenMlsProvider for MlsPersistentPqProvider<'a> {
     }
 
     fn crypto(&self) -> &Self::CryptoProvider {
-        &self.crypto
+        self.crypto
     }
 
     fn rand(&self) -> &Self::RandProvider {
-        &self.crypto
+        self.crypto
     }
 }

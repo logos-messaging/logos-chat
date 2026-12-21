@@ -7,7 +7,7 @@ use crate::{
         ConversationIdRef, Convo, ConvoBase, ConvoStatus, Debuggable, GroupV3Convo, HasStatus,
         Identified, Typed,
     },
-    service_context::ServiceContext,
+    service_context::ConvoContext,
 };
 
 type DelegateGroup = GroupV3Convo;
@@ -21,7 +21,7 @@ pub struct DirectV2Convo {
 impl DirectV2Convo {
     /// Create a new DM
     pub fn create<S: ExternalServices>(
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
         let inner_group = DelegateGroup::new(cx, "DM", "", signers)?;
@@ -63,7 +63,7 @@ where
 {
     fn send_content(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
         self.inner_group.send_content(cx, content)
@@ -71,18 +71,15 @@ where
 
     fn handle_payload(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
         self.inner_group.handle_payload(cx, payload, delivery_info)
     }
 
-    fn wakeup(
-        &mut self,
-        service_ctx: &mut ServiceContext<S>,
-    ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.wakeup(service_ctx)
+    fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<crate::ConvoOutcome, ChatError> {
+        self.inner_group.wakeup(cx)
     }
 
     fn handle_delivery_report(

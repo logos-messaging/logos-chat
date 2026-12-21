@@ -41,7 +41,12 @@ pub struct ScopedKvStore<'a> {
     scope: Scope<'a>,
 }
 
-impl ScopedKvStore<'_> {
+impl<'a> ScopedKvStore<'a> {
+    /// The instance the scope is bound to.
+    pub fn instance(&self) -> &'a str {
+        self.scope.instance
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         self.tx.get(&self.scope, key)
     }
@@ -60,5 +65,10 @@ impl ScopedKvStore<'_> {
 
     pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), StorageError> {
         self.tx.delete_prefix(&self.scope, prefix)
+    }
+
+    /// Deletes every key in the scope.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        self.tx.delete_scope(&self.scope)
     }
 }

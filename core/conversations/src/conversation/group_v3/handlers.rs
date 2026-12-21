@@ -7,7 +7,7 @@ use prost::Message as _;
 use tracing::{debug, warn};
 
 use crate::conversation::mls_utils::EpochFingerprint;
-use crate::service_context::ServiceContext;
+use crate::service_context::{ServiceContext, TxContext};
 use crate::{ChatError, Content, ConvoOutcome, ExternalServices, MessageId, Observation, Signer};
 
 use super::payloads::GroupV3FrameType;
@@ -15,13 +15,14 @@ use super::sds_channel::SdsOutput;
 use super::{DeferredCommit, Frame, GroupV3Convo, MAX_LATER_EPOCH_MSGS, debug_events, trace};
 
 impl GroupV3Convo {
-    /// Reads each new message's epoch data, then puts each released message through MLS, in
-    /// order. A failure warns and moves on to the next message.
+    /// Queues the records SDS sends, reads each new message's epoch data, then puts each released
+    /// message through MLS, in order. A failure warns and moves on to the next message.
     pub(super) fn handle_sds_output<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         output: SdsOutput,
     ) -> Vec<Observation> {
+        self.outbox.extend(output.outgoing);
         for received in &output.buffered {
             self.debug_data
                 .record_epoch_data(received.packet(), &self.mls_group);
@@ -50,7 +51,7 @@ impl GroupV3Convo {
     /// Handle a message SDS released.
     fn handle_sds_message_ready<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         message_id: MessageId,
         message: Option<ProtocolMessage>,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -65,7 +66,7 @@ impl GroupV3Convo {
     /// and the id SDS released it under.
     fn handle_mls_protocol_msg<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         message_id: MessageId,
         protocol_message: ProtocolMessage,
     ) -> Result<ConvoOutcome, ChatError> {
@@ -89,10 +90,7 @@ impl GroupV3Convo {
         }
 
         let is_commit = protocol_message.content_type() == ContentType::Commit;
-        let processed = match self
-            .mls_group
-            .process_message(&cx.mls_provider, protocol_message)
-        {
+        let processed = match self.mls_group.process_message(&cx.mls(), protocol_message) {
             Ok(processed) => processed,
             Err(ProcessMessageError::ValidationError(ValidationError::CannotDecryptOwnMessage)) => {
                 debug!(convo = %self.convo_id, "dropping own message");
@@ -108,13 +106,13 @@ impl GroupV3Convo {
             }
         };
 
-        self.handle_mls_msg(cx, message_id, processed)
+        self.handle_mls_msg(cx.services, message_id, processed)
     }
 
     /// Handle the deferred messages again. Call after the epoch changes.
     pub(super) fn handle_later_epoch_msgs<S: ExternalServices>(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
     ) -> Vec<Observation> {
         let mut observations = Vec::new();
         for (message_id, message) in std::mem::take(&mut self.later_epoch_msgs) {

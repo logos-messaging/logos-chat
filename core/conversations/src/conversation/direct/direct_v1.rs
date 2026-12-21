@@ -3,10 +3,9 @@ use crate::identity::SignerKey;
 use crate::{
     ChatError, ConvoMetadata, DebugData, DeliveryInfo, ExternalServices, MessageId, Signer,
     conversation::{
-        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupConvo, GroupV1Convo, HasStatus,
-        Identified, Typed,
+        ConversationIdRef, Convo, ConvoBase, Debuggable, GroupV1Convo, HasStatus, Identified, Typed,
     },
-    service_context::ServiceContext,
+    service_context::ConvoContext,
 };
 
 type DelegateGroup = GroupV1Convo;
@@ -22,11 +21,10 @@ impl DirectV1Convo {
     // While the conversation is limited to 2 participants, each participants may
     // have multiple Installations.
     pub fn new<S: ExternalServices>(
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let mut inner_group = DelegateGroup::new(cx)?;
-        inner_group.add_signer(cx, members)?;
+        let inner_group = DelegateGroup::create(cx, members)?;
         Ok(Self { inner_group })
     }
 }
@@ -61,7 +59,7 @@ where
 {
     fn send_content(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
         self.inner_group.send_content(cx, content)
@@ -69,18 +67,15 @@ where
 
     fn handle_payload(
         &mut self,
-        cx: &mut ServiceContext<S>,
+        cx: &mut ConvoContext<'_, S>,
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<crate::ConvoOutcome, ChatError> {
         self.inner_group.handle_payload(cx, payload, delivery_info)
     }
 
-    fn wakeup(
-        &mut self,
-        service_ctx: &mut ServiceContext<S>,
-    ) -> Result<crate::ConvoOutcome, ChatError> {
-        self.inner_group.wakeup(service_ctx)
+    fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<crate::ConvoOutcome, ChatError> {
+        self.inner_group.wakeup(cx)
     }
 
     fn handle_delivery_report(
