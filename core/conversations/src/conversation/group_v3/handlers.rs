@@ -1,7 +1,7 @@
 use openmls::framing::{ApplicationMessage, ProtocolMessage};
 use openmls::prelude::{
-    ContentType, Member, ProcessMessageError, ProcessedMessage, ProcessedMessageContent, Sender,
-    StagedCommit, ValidationError,
+    Member, ProcessMessageError, ProcessedMessage, ProcessedMessageContent, Sender, StagedCommit,
+    ValidationError,
 };
 use prost::Message as _;
 use tracing::{debug, warn};
@@ -11,25 +11,22 @@ use crate::service_context::ServiceContext;
 use crate::{ChatError, Content, ConvoOutcome, ExternalServices, MessageId, Observation, Signer};
 
 use super::payloads::GroupV3FrameType;
-use super::sds_channel::SdsOutput;
+use super::sds_channel::{SdsOutput, TimestampedPayload};
 use super::{DeferredCommit, Frame, GroupV3ConvoData, MAX_LATER_EPOCH_MSGS, debug_events, trace};
 
 impl GroupV3ConvoData {
-    /// Reads each new message's epoch data, then puts each released message through MLS, in
+    /// Reads the arrived packet's epoch data, then puts each released message through MLS, in
     /// order. A failure warns and moves on to the next message.
     pub(super) fn handle_sds_output<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         output: SdsOutput,
     ) -> Vec<Observation> {
-        for received in &output.buffered {
-            self.debug_data
-                .record_epoch_data(received.packet(), &self.mls_group);
+        if let Some(arrived) = &output.arrived {
+            self.record_epoch_data(arrived);
         }
         let mut observations = output.observations;
         for received in output.released {
-            self.debug_data
-                .record_epoch_data(received.packet(), &self.mls_group);
             let message_id = received.message_id().clone();
             let message = received.packet().protocol_message();
 
@@ -45,6 +42,25 @@ impl GroupV3ConvoData {
             }
         }
         observations
+    }
+
+    /// Reads the sender's epoch data from a packet header. We read it on arrival, because SDS
+    /// never releases a forked signer's packets. We drop headers from anyone who isn't a signer,
+    /// so they can't grow what we store.
+    fn record_epoch_data(&mut self, arrived: &TimestampedPayload) {
+        let packet = arrived.received.packet();
+        self.debug_data.record_epoch_data(packet, &self.mls_group);
+        let (Ok(sender), Ok(epoch_data)) = (packet.sender(), packet.epoch_data()) else {
+            return;
+        };
+        let is_signer = self
+            .mls_group
+            .members()
+            .any(|member| member.signature_key == sender.as_bytes());
+        if is_signer {
+            self.sync
+                .on_epoch_data(sender, epoch_data, arrived.lamport_timestamp);
+        }
     }
 
     /// Handle a message SDS released.
@@ -88,7 +104,6 @@ impl GroupV3ConvoData {
             return Ok(self.default_outcome());
         }
 
-        let is_commit = protocol_message.content_type() == ContentType::Commit;
         let processed = match self
             .mls_group
             .process_message(&cx.mls_provider, protocol_message)
@@ -99,10 +114,6 @@ impl GroupV3ConvoData {
                 return Ok(self.default_outcome());
             }
             Err(e) => {
-                // A commit for our epoch applies on the branch that made it.
-                if is_commit {
-                    self.sync.suspect(self.mls_group.epoch().as_u64());
-                }
                 trace::refused(heard, &e);
                 return Err(ChatError::generic(e));
             }

@@ -24,7 +24,8 @@ fn settle(h: &mut TestHarness<4>) {
 }
 
 /// Saro and Raya each add Pax in epoch 1 without hearing the other's commit,
-/// so they hold different states at epoch 2. Pax joins Saro's branch.
+/// so they hold different states at epoch 2. Pax joins Saro's branch. Each then
+/// sends a message, so the others read its epoch data from the header.
 /// `also_reject` holds back more of everyone's frames from then on.
 fn fork(h: &mut TestHarness<4>, convo: &str, also_reject: fn(&[u8]) -> bool) {
     let pax = [h.pax().account()];
@@ -47,6 +48,10 @@ fn fork(h: &mut TestHarness<4>, convo: &str, also_reject: fn(&[u8]) -> bool) {
             .ds()
             .reject_publishes(move |e| also_reject(&e.data));
     }
+    settle(h);
+    h.saro().send_content(convo, b"from saro").unwrap();
+    h.raya().send_content(convo, b"from raya").unwrap();
+    h.pax().send_content(convo, b"from pax").unwrap();
     settle(h);
 }
 
@@ -73,14 +78,18 @@ fn sync_of(h: &mut TestHarness<4>, viewer: usize, convo: &str, member: usize) ->
     state["sync"].as_str().expect("a sync name").to_owned()
 }
 
+/// Saro and Pax outnumber Raya, so only Raya needs repair.
 #[test]
-fn both_sides_of_a_fork_see_it() {
+fn only_the_smaller_side_of_a_fork_needs_repair() {
     let (mut h, convo) = group_of_saro_and_raya();
     fork(&mut h, &convo, nothing);
 
-    let forked = ConvoStatus::NeedsRepair;
-    assert_eq!(h.saro().convo_status(&convo).unwrap(), forked);
-    assert_eq!(h.raya().convo_status(&convo).unwrap(), forked);
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
+    assert_eq!(h.pax().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
+    assert_eq!(
+        h.raya().convo_status(&convo).unwrap(),
+        ConvoStatus::NeedsRepair
+    );
 }
 
 /// Raya's status through a fork and its repair.
@@ -102,7 +111,7 @@ fn status_follows_a_fork_and_its_repair() {
     assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
-/// Raya's branch, and Pax on it, sign epoch 2 while Saro is still in epoch 1.
+/// Raya's branch, and Pax on it, send at epoch 2 while Saro is still in epoch 1.
 /// Saro must still see the fork once its own commit lands.
 #[test]
 fn a_rival_heard_before_our_own_commit_lands_is_a_fork() {
@@ -116,21 +125,27 @@ fn a_rival_heard_before_our_own_commit_lands_is_a_fork() {
     h.raya().group_add_participants(&convo, &pax).unwrap();
     h.tolerate_inbound_errors();
     h.process_until(|h| h.pax().convo_count() == 1);
+    h.raya().send_content(&convo, b"from raya").unwrap();
+    h.pax().send_content(&convo, b"from pax").unwrap();
     h.process(Duration::from_secs(1));
 
     h.saro().group_add_participants(&convo, &pax).unwrap();
+    settle(&mut h);
+    // Saro dropped Pax's first header: Pax was not yet a signer in Saro's group.
+    h.pax().send_content(&convo, b"again from pax").unwrap();
     settle(&mut h);
 
     let forked = ConvoStatus::NeedsRepair;
     assert_eq!(h.saro().convo_status(&convo).unwrap(), forked);
 }
 
-/// Saro stays `Forked` through Pax's beacons, and clears only once Raya is
-/// back on Saro's branch.
+/// Saro's branch is the selected one, so Saro stays healthy while Raya is
+/// re-added.
 #[test]
-fn the_side_that_stays_clears_once_the_other_is_readded() {
+fn the_selected_side_stays_healthy_through_a_repair() {
     let (mut h, convo) = group_of_saro_and_raya();
     fork(&mut h, &convo, nothing);
+    assert_eq!(h.saro().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 
     assert_eq!(h.raya().group_request_readd(&convo).unwrap(), 1);
     settle(&mut h);
@@ -156,20 +171,6 @@ fn removing_the_forked_member_ends_the_fork() {
         h.saro().convo_status(&convo).unwrap(),
         ConvoStatus::NeedsRepair
     );
-}
-
-/// No beacons, so only Saro's next commit says something is wrong.
-#[test]
-fn a_commit_on_the_other_branch_is_only_a_suspicion() {
-    let (mut h, convo) = group_of_saro_and_raya();
-    fork(&mut h, &convo, group_v3_wire::is_beacon);
-    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
-
-    let mira = [h.mira().account()];
-    h.saro().group_add_participants(&convo, &mira).unwrap();
-    h.process(Duration::from_secs(1));
-
-    assert_eq!(h.raya().convo_status(&convo).unwrap(), ConvoStatus::Healthy);
 }
 
 /// Each side of a fork reaches epoch 2 on its own commit, so the two share the
@@ -209,7 +210,7 @@ fn a_healthy_group_is_synced() {
 #[test]
 fn a_member_is_confirmed_by_a_message() {
     let (mut h, convo) = group_of_saro_and_raya();
-    assert_eq!(sync_of(&mut h, RAYA, &convo, SARO), "unconfirmed");
+    assert_eq!(sync_of(&mut h, RAYA, &convo, SARO), "unknown");
 
     h.saro().send_content(&convo, b"hello raya").unwrap();
     h.process_until(|h| h.raya().check(&convo, b"hello raya"));
@@ -223,18 +224,15 @@ fn a_member_is_confirmed_by_a_message() {
 }
 
 #[test]
-fn each_side_of_a_fork_sees_the_other_forked() {
+fn both_sides_of_a_fork_agree_who_is_forked() {
     let (mut h, convo) = group_of_saro_and_raya();
     fork(&mut h, &convo, nothing);
-    h.saro().send_content(&convo, b"from saro").unwrap();
-    h.raya().send_content(&convo, b"from raya").unwrap();
-    h.pax().send_content(&convo, b"from pax").unwrap();
-    h.process_until(|h| h.saro().check(&convo, b"from pax") && h.pax().check(&convo, b"from saro"));
 
-    assert_eq!(sync_of(&mut h, SARO, &convo, RAYA), "forked");
-    assert_eq!(sync_of(&mut h, SARO, &convo, PAX), "synced");
-    assert_eq!(sync_of(&mut h, RAYA, &convo, SARO), "forked");
-    assert_eq!(sync_of(&mut h, RAYA, &convo, PAX), "forked");
+    for viewer in [SARO, RAYA] {
+        assert_eq!(sync_of(&mut h, viewer, &convo, SARO), "synced");
+        assert_eq!(sync_of(&mut h, viewer, &convo, PAX), "synced");
+        assert_eq!(sync_of(&mut h, viewer, &convo, RAYA), "forked");
+    }
 }
 
 /// Saro's commit adding Pax never reaches Raya, so Saro is a state ahead.
@@ -255,8 +253,8 @@ fn a_member_who_missed_a_commit_is_behind() {
     h.saro().send_content(&convo, b"at two").unwrap();
     settle(&mut h);
 
-    assert_eq!(sync_of(&mut h, SARO, &convo, RAYA), "behind");
-    assert_eq!(sync_of(&mut h, RAYA, &convo, SARO), "ahead");
+    assert_eq!(sync_of(&mut h, SARO, &convo, RAYA), "desynced");
+    assert_eq!(sync_of(&mut h, RAYA, &convo, SARO), "synced");
 }
 
 /// Raya has merged no commit since joining. Raya's first message still tells

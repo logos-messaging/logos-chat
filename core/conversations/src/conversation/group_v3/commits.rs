@@ -102,13 +102,6 @@ impl GroupV3ConvoData {
         // Recorded before the sends below, so a failed send cannot skip it.
         trace::epoch(self);
 
-        // Notify Epoch history that we've updated the group state.
-        // Record the fingerprint of the final state, to catch any state bugs
-        self.epoch_data.advance_to(
-            self.mls_group.epoch().as_u64(),
-            EpochFingerprint::from_group(&self.mls_group),
-        );
-
         self.drop_expired_deferred_commits();
         self.enter_epoch(cx);
         info!(

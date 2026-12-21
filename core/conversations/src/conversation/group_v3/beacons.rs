@@ -227,47 +227,6 @@ impl Beacons {
         Ok((beacon, vouchers))
     }
 
-    /// Whether every key that signed `branch` has since vouched for a state we
-    /// held. True once its signers are forgotten.
-    pub fn rejoined(&self, branch: &Branch) -> bool {
-        let mut signers = self
-            .heard(branch.epoch)
-            .filter(|(id, ..)| *id == branch.epoch_id)
-            .map(|(.., signer)| signer);
-        signers.all(|signer| {
-            self.store
-                .signers
-                .range((Bound::Excluded(branch.epoch), Bound::Unbounded))
-                .any(|(&later, _)| {
-                    self.heard(later)
-                        .any(|(id, _, s)| s == signer && self.our_epoch_id(later) == Some(id))
-                })
-        })
-    }
-
-    /// Whether no key that signed `branch` is in `roster`: nobody on it is left
-    /// to rejoin. True once its signers are forgotten.
-    pub fn departed<K: AsRef<[u8]>>(&self, branch: &Branch, roster: &[K]) -> bool {
-        self.heard(branch.epoch)
-            .filter(|(id, ..)| *id == branch.epoch_id)
-            .all(|(.., signer)| !roster.iter().any(|k| k.as_ref() == signer))
-    }
-
-    /// The branches peers signed at `epoch` that we verified.
-    pub fn peers_at(&self, epoch: u64) -> Vec<Branch> {
-        let ids: BTreeSet<_> = self
-            .heard(epoch)
-            .filter(|(.., signer)| *signer != self.own)
-            .map(|(id, ..)| id)
-            .collect();
-        ids.into_iter()
-            .map(|id| Branch {
-                epoch,
-                epoch_id: id.to_string(),
-            })
-            .collect()
-    }
-
     fn superseded(&self, epoch: u64, id: &str) -> bool {
         let signers: Vec<_> = self
             .heard(epoch)

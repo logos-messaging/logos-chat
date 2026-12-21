@@ -41,11 +41,17 @@ pub(super) struct SdsChannel {
 /// What a receive or a tick changed, for GroupV3 to act on.
 #[derive(Default)]
 pub(super) struct SdsOutput {
-    /// Messages SDS newly buffered, waiting on their history.
-    pub(super) buffered: Vec<ReceivedGroupV3Packet>,
+    /// The packet a receive took in, whether SDS released or buffered it.
+    pub(super) arrived: Option<TimestampedPayload>,
     /// Messages SDS released, in order.
     pub(super) released: Vec<ReceivedGroupV3Packet>,
     pub(super) observations: Vec<Observation>,
+}
+
+/// A packet as it arrived, and the SDS timestamp its sender gave it.
+pub(super) struct TimestampedPayload {
+    pub(super) received: ReceivedGroupV3Packet,
+    pub(super) lamport_timestamp: u64,
 }
 
 impl SdsChannel {
@@ -152,10 +158,17 @@ impl SdsChannel {
             .content
             .as_ref()
             .and_then(|c| GroupV3Packet::from_sds_content(&record.header.message_id, c).ok());
+        let lamport_timestamp = record.header.lamport_timestamp.unwrap_or_default();
 
         let retrieval_hint = delivery_info.and_then(|info| self.kept_hint(&info.delivery_msg_id));
         match self.channel.receive(record, retrieval_hint, now_ms(cx)) {
-            Ok(events) => self.handle_events(cx, events, arriving, &mut output),
+            Ok(events) => {
+                output.arrived = arriving.map(|received| TimestampedPayload {
+                    received,
+                    lamport_timestamp,
+                });
+                self.handle_events(cx, events, &mut output);
+            }
             // A peer's record SDS refuses is dropped, like a released message that fails.
             Err(e) => {
                 warn!(convo = %self.convo_id, error = %e, "sds refused a record");
@@ -170,7 +183,7 @@ impl SdsChannel {
     pub(super) fn tick<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) -> SdsOutput {
         let events = self.channel.tick(now_ms(cx), &mut rand_0_10::rng());
         let mut output = SdsOutput::default();
-        self.handle_events(cx, events, None, &mut output);
+        self.handle_events(cx, events, &mut output);
         output
     }
 
@@ -191,7 +204,6 @@ impl SdsChannel {
         &mut self,
         cx: &mut ServiceContext<S>,
         events: Vec<Event>,
-        mut arriving: Option<ReceivedGroupV3Packet>,
         output: &mut SdsOutput,
     ) {
         let observations = &mut output.observations;
@@ -237,10 +249,6 @@ impl SdsChannel {
                     buffered_dependencies,
                     ..
                 } => {
-                    // SDS buffers only the message that just arrived.
-                    if let Some(packet) = arriving.take() {
-                        output.buffered.push(packet);
-                    }
                     observations.push(debug_events::sds_buffered(
                         message_id,
                         &missing_dependencies,

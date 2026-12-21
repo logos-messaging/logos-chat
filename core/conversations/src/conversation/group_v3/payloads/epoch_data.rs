@@ -1,4 +1,3 @@
-use openmls::group::MlsGroup;
 use prost::Message;
 
 use crate::ChatError;
@@ -19,15 +18,6 @@ impl EpochData {
             epoch_num,
             history: vec![],
         }
-    }
-
-    /// Starts at `group`'s epoch, with its fingerprint, so that peers can check a member's state
-    /// before its first commit.
-    pub fn from_group(group: &MlsGroup) -> Self {
-        let epoch = group.epoch().as_u64();
-        let mut data = Self::starting_at(epoch);
-        data.advance_to(epoch, EpochFingerprint::from_group(group));
-        data
     }
 
     pub fn advance_to(&mut self, epoch: u64, fingerprint: EpochFingerprint) {

@@ -2,7 +2,7 @@ use tracing::info;
 
 use crate::ExternalServices;
 
-use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, SyncState};
+use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, SyncStatus};
 
 #[derive(PartialEq)]
 pub(in super::super) struct ForkedState;
@@ -20,7 +20,7 @@ impl StateMeta for ForkedState {
         info!(state = self.name(), "Exit State")
     }
 
-    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, _now: &SyncState) -> Option<Gv3States> {
+    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, _now: &SyncStatus) -> Option<Gv3States> {
         None
     }
 }

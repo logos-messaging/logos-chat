@@ -4,7 +4,7 @@ use crate::conversation::MessageId;
 use crate::service_context::ServiceContext;
 use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
 
-use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, StateUpdate, SyncState, defaults};
+use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, StateUpdate, SyncStatus, defaults};
 
 #[derive(PartialEq)]
 pub(in super::super) struct IdleState;
@@ -22,9 +22,9 @@ impl StateMeta for IdleState {
         info!(state = self.name(), "Exit State")
     }
 
-    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, now: &SyncState) -> Option<Gv3States> {
+    fn on_sync_change(&self, _data: &mut GroupV3ConvoData, now: &SyncStatus) -> Option<Gv3States> {
         match now {
-            SyncState::Forked { .. } => Some(Gv3States::forked()),
+            SyncStatus::Forked => Some(Gv3States::forked()),
             _ => None,
         }
     }

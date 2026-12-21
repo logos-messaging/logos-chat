@@ -64,11 +64,10 @@ use super::mls_utils::{fetch_key_packages, member_diff, unique};
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
-use self::payloads::{EncryptedSdsMessage, EpochData};
+use self::payloads::EncryptedSdsMessage;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
-use self::sync_state::SyncState;
-use self::sync_state::SyncTracker;
+use self::sync_state::{GroupSyncState, SyncStatus};
 
 // Type Aliases
 type Frame = payloads::GroupV3Frame;
@@ -195,10 +194,9 @@ struct GroupV3ConvoData {
     readds: VecDeque<(Vec<u8>, u64)>,
     /// Our last re-add request's attempt; it picks the answerer.
     readd_attempt: u32,
-    sync: SyncTracker,
+    sync: GroupSyncState,
     /// The status last reported to the app.
     reported_status: ConvoStatus,
-    epoch_data: EpochData,
     later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
     debug_data: DebugState,
 }
@@ -325,8 +323,12 @@ impl GroupV3ConvoData {
     ) -> Result<Self, ChatError> {
         let convo_id = hex::encode(mls_group.group_id().as_slice());
         let channel = SdsChannel::new(cx, &convo_id, start, keys)?;
+        let sync = GroupSyncState::new(
+            cx.mls_identity.signer_key().clone(),
+            mls_group.epoch().as_u64(),
+            EpochFingerprint::from_group(&mls_group),
+        );
         Ok(Self {
-            epoch_data: EpochData::from_group(&mls_group),
             convo_id,
             mls_group,
             channel,
@@ -335,7 +337,7 @@ impl GroupV3ConvoData {
             beacons: Beacons::default(),
             readds: VecDeque::new(),
             readd_attempt: 0,
-            sync: SyncTracker::default(),
+            sync,
             reported_status: ConvoStatus::Paused,
             later_epoch_msgs: Vec::with_capacity(MAX_LATER_EPOCH_MSGS),
             debug_data: DebugState::default(),
@@ -455,7 +457,7 @@ impl GroupV3ConvoData {
 
     /// Reports the status once it differs from what the app last heard.
     fn report_status(&mut self, outcome: &mut ConvoOutcome) {
-        let status = self.sync.state().status();
+        let status = self.sync_status().convo_status();
         if status != self.reported_status {
             self.reported_status = status;
             outcome
@@ -463,22 +465,31 @@ impl GroupV3ConvoData {
                 .push(Observation::StatusChanged(status));
         }
     }
+
+    /// Our own `SyncStatus`.
+    fn sync_status(&self) -> SyncStatus {
+        self.sync.local_status(&self.signer_keys())
+    }
+
+    /// Each current signer's key, ours included.
+    fn signer_keys(&self) -> Vec<SignerKey> {
+        self.mls_group
+            .members()
+            .map(|member| SignerKey::from(member.signature_key.as_slice()))
+            .collect()
+    }
 }
 
 impl GroupV3ConvoData {
     /// Call after merging any commit, ours or a peer's.
     fn enter_epoch<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         self.channel.advance_keys(cx, &self.mls_group);
-        self.sync.enter_epoch();
+        self.sync.on_epoch_change(
+            self.mls_group.epoch().as_u64(),
+            EpochFingerprint::from_group(&self.mls_group),
+        );
         self.beacons
             .enter_epoch(cx, &self.mls_group, &self.convo_id);
-        let roster: Vec<_> = self.mls_group.members().map(|m| m.signature_key).collect();
-        self.sync.forget_departed(&self.beacons, &roster);
-        // Peers who got here first signed this epoch while it was ahead of us.
-        let epoch = self.mls_group.epoch().as_u64();
-        for peer in self.beacons.peers_at(epoch) {
-            self.observe_beacon(peer);
-        }
         self.send_beacon(cx);
     }
 
@@ -491,12 +502,8 @@ impl GroupV3ConvoData {
             Some(external::Inbound::Beacon(beacon)) => {
                 let crypto = cx.mls_provider.crypto();
                 let keys = self.mls_group.members().map(|m| m.signature_key);
-                if let Some(peer) =
-                    self.beacons
-                        .receive_frame(crypto, &self.convo_id, keys, beacon, frame)
-                {
-                    self.observe_beacon(peer);
-                }
+                self.beacons
+                    .receive_frame(crypto, &self.convo_id, keys, beacon, frame);
                 Ok(self.default_outcome())
             }
             Some(external::Inbound::Sealed(msg)) => self.receive_sealed(cx, msg),
@@ -504,18 +511,6 @@ impl GroupV3ConvoData {
                 debug!(convo = %self.convo_id, "refused a malformed external frame");
                 Ok(self.default_outcome())
             }
-        }
-    }
-
-    /// A verified peer beacon: the only evidence that concludes or clears a
-    /// fork. Detection only: nothing here asks for a re-add.
-    fn observe_beacon(&mut self, peer: external::Branch) {
-        let before = self.sync.state().clone();
-        let epoch = self.mls_group.epoch().as_u64();
-        self.sync.observe(&self.beacons, epoch, peer);
-        let now = self.sync.state();
-        if now != &before && matches!(now, SyncState::Forked { .. }) {
-            warn!(convo = %self.convo_id, state = ?now, "fork detected");
         }
     }
 }
@@ -692,7 +687,7 @@ impl Typed for GroupV3Convo {
 
 impl HasStatus for GroupV3Convo {
     fn status(&self) -> ConvoStatus {
-        self.data.sync.state().status()
+        self.data.sync_status().convo_status()
     }
 }
 
@@ -705,13 +700,7 @@ impl Debuggable for GroupV3Convo {
                 "epoch_fingerprint".to_owned(),
                 EpochFingerprint::from_group(group).to_string().into(),
             ),
-            (
-                "members".to_owned(),
-                self.data
-                    .debug_data
-                    .members(group, &self.data.beacons)
-                    .into(),
-            ),
+            ("members".to_owned(), self.data.members_debug_data().into()),
         ])
     }
 }
@@ -731,5 +720,40 @@ impl ConvoBase for GroupV3Convo {
 
     fn metadata(&self) -> Option<ConvoMetadata> {
         mls_groups::metadata(&self.data.mls_group)
+    }
+}
+
+impl GroupV3ConvoData {
+    /// Each signer's `SyncStatus`, and the newest epoch we know it at.
+    fn members_debug_data(&self) -> Vec<serde_json::Value> {
+        let signer_keys = self.signer_keys();
+        let own_signer_key = self
+            .mls_group
+            .own_leaf_node()
+            .map(|leaf| SignerKey::from(leaf.signature_key().as_slice()));
+        let local_epoch_data = self.sync.local_epoch_data();
+        signer_keys
+            .iter()
+            .map(|signer_key| {
+                let status = self.sync.status(signer_key, &signer_keys);
+                let mut member = DebugData::from_iter([
+                    ("signer".to_owned(), signer_key.to_string().into()),
+                    ("sync".to_owned(), status.to_string().into()),
+                ]);
+                let epoch_data = if own_signer_key.as_ref() == Some(signer_key) {
+                    Some(&local_epoch_data)
+                } else {
+                    self.sync.remote_epoch_data(signer_key)
+                };
+                if let Some((epoch, fingerprint)) = epoch_data.and_then(|data| data.iter().next()) {
+                    member.insert("epoch".to_owned(), epoch.into());
+                    member.insert(
+                        "epoch_fingerprint".to_owned(),
+                        fingerprint.to_string().into(),
+                    );
+                }
+                member.into()
+            })
+            .collect()
     }
 }

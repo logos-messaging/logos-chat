@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 
 use crate::SignerKey;
 use crate::conversation::ConvoStatus;
@@ -44,6 +45,17 @@ impl SyncStatus {
             Self::Desynced => ConvoStatus::Paused,
             Self::Forked => ConvoStatus::NeedsRepair,
         }
+    }
+}
+
+impl fmt::Display for SyncStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown",
+            Self::Synced => "synced",
+            Self::Desynced => "desynced",
+            Self::Forked => "forked",
+        })
     }
 }
 
@@ -106,6 +118,11 @@ impl GroupSyncState {
             // From before the split, yet past the selected branch: it may be on either.
             Ordering::Greater => SyncStatus::Unknown,
         }
+    }
+
+    /// Our own `SyncStatus`.
+    pub(crate) fn local_status(&self, signer_keys: &[SignerKey]) -> SyncStatus {
+        self.status(&self.own, signer_keys)
     }
 
     /// What our packet headers carry.
