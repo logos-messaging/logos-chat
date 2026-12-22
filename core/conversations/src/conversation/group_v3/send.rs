@@ -9,9 +9,9 @@ use crate::{
 };
 
 use super::payloads::{GroupV3External, GroupV3FrameType, GroupV3Header, GroupV3Packet};
-use super::{Frame, GroupV3Convo, delivery_address_from_id, recovery_convo_id, trace};
+use super::{Frame, GroupV3ConvoData, delivery_address_from_id, recovery_convo_id, trace};
 
-impl GroupV3Convo {
+impl GroupV3ConvoData {
     /// Primary entry point to putting a Frame into the conversation.
     ///
     /// EncodeFrame -> MlsEncrypt -> SDS -> Wrap in Envelope
