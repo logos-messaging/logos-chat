@@ -2,8 +2,12 @@ name: Docs
 
 on:
   push:
-    branches: [main]
+    branches: [main, jazzz/cargo-docs]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to document
+        default: main
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+            ref: ${{ inputs.ref }}
       - run: rustup update stable && rustup default stable
       # hashgraph-like-consensus's build.rs shells out to protoc via prost-build.
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
