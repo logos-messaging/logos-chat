@@ -17,7 +17,7 @@ pub struct Content {
     pub bytes: Vec<u8>,
     pub sender: AuthenticatedSigner,
     /// Id of this content, as every peer that received it computes it — the
-    /// same [`MessageId`](crate::MessageId) `send_content` returns to the
+    /// same [`MessageId`] `send_content` returns to the
     /// sender. Lets a consumer reference the content, e.g. a reply.
     ///
     /// Opaque, defined by each conversation type, and valid between peers of

@@ -262,7 +262,7 @@ pub fn client_with(
 }
 
 /// The Logos client: a [`ChatClient`] wired to the Logos service stack —
-/// the [`Installation`](logos_generic_chat::Installation) its store holds, the keypackage +
+/// the [`Installation`] its store holds, the keypackage +
 /// account registry ([`ContactRegistry`], the keypackage store; it queries
 /// over HTTP and submits over HTTP or the delivery network per
 /// [`LogosConfig::set_registry_publish_mode`]),
