@@ -61,7 +61,8 @@ impl GroupV3ConvoData {
         cx: &mut ServiceContext<S>,
         mls_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
-        let header = GroupV3Header::new(cx.mls_identity.signer_key(), &self.epoch_data);
+        let header =
+            GroupV3Header::new(cx.mls_identity.signer_key(), &self.sync.local_epoch_data());
         let packet = GroupV3Packet::from_mls_message(header, mls_msg)?;
 
         self.channel.send(cx, packet)

@@ -24,7 +24,7 @@ use crate::conversation::MessageId;
 use crate::service_context::ServiceContext;
 use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
 
-use super::{GroupV3ConvoData, SyncState};
+use super::{GroupV3ConvoData, SyncStatus};
 
 pub(super) trait StateOps<S: ExternalServices>: StateMeta {
     fn add_signer(
@@ -76,8 +76,8 @@ pub(super) trait StateMeta {
     fn on_enter(&self, data: &mut GroupV3ConvoData);
     fn on_exit(&self, data: &mut GroupV3ConvoData);
 
-    /// The sync state changed during an op; the state to move to, if any.
-    fn on_sync_change(&self, data: &mut GroupV3ConvoData, now: &SyncState) -> Option<Gv3States>;
+    /// Our `SyncStatus` changed during an op; the state to move to, if any.
+    fn on_sync_change(&self, data: &mut GroupV3ConvoData, now: &SyncStatus) -> Option<Gv3States>;
 }
 
 /// An operation's result, and the state to move to, if any.
@@ -140,7 +140,7 @@ impl Gv3States {
         data: &mut GroupV3ConvoData,
         op: impl FnOnce(&dyn StateOps<S>, &mut GroupV3ConvoData) -> Result<StateUpdate<T>, ChatError>,
     ) -> Result<T, ChatError> {
-        let before = data.sync.state().clone();
+        let before = data.sync_status();
 
         let result = op(self.ops(), data).map(|update| {
             if let Some(next) = update.next {
@@ -149,8 +149,8 @@ impl Gv3States {
             update.value
         });
 
-        // Checked even when the op failed: it may have changed the sync state first.
-        let now = data.sync.state().clone();
+        // Checked even when the op failed: it may have changed our status first.
+        let now = data.sync_status();
         if now != before
             && let Some(next) = self.meta().on_sync_change(data, &now)
         {

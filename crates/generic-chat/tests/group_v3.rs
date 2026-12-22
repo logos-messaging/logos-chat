@@ -492,20 +492,27 @@ fn a_forked_member_hears_of_the_fork_and_rejoins() {
         ((raya, raya_events), (saro, saro_events))
     };
 
-    for events in [&*stray_events, &*stayer_events] {
-        wait_for_event(
-            events,
-            "ConversationStatusChanged(NeedsRepair)",
-            Duration::from_secs(10),
-            |e| match e {
-                Event::ConversationStatusChanged {
-                    convo_id: c,
-                    status,
-                } if **c == *convo_id && *status == ConvoStatus::NeedsRepair => Some(()),
-                _ => None,
-            },
-        );
+    // Each reads the others' epoch data from their packet headers.
+    for client in [&mut *stray, &mut *stayer, &mut pax] {
+        client.send_message(&convo_id, b"after the fork").unwrap();
     }
+    // Pax and the stayer outnumber the stray, so only the stray needs repair.
+    wait_for_event(
+        stray_events,
+        "ConversationStatusChanged(NeedsRepair)",
+        Duration::from_secs(10),
+        |e| match e {
+            Event::ConversationStatusChanged {
+                convo_id: c,
+                status,
+            } if **c == *convo_id && *status == ConvoStatus::NeedsRepair => Some(()),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        stayer.conversation_status(&convo_id).unwrap(),
+        ConvoStatus::Healthy
+    );
     assert_eq!(
         stray.conversation_status(&convo_id).unwrap(),
         ConvoStatus::NeedsRepair
@@ -526,20 +533,6 @@ fn a_forked_member_hears_of_the_fork_and_rejoins() {
                 .then_some(())
         },
     );
-    // Its fork clears for the member who stayed, once the stray signs its branch.
-    wait_for_event(
-        stayer_events,
-        "ConversationStatusChanged(Healthy)",
-        Duration::from_secs(10),
-        |e| match e {
-            Event::ConversationStatusChanged {
-                convo_id: c,
-                status,
-            } if **c == *convo_id => (*status == ConvoStatus::Healthy).then_some(()),
-            _ => None,
-        },
-    );
-
     stayer.send_message(&convo_id, b"welcome back").unwrap();
     wait_for_message(stray_events, b"welcome back");
     stray.send_message(&convo_id, b"thanks").unwrap();
