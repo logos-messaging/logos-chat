@@ -358,7 +358,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     }
 
     /// Remove members from an existing group conversation, naming them by
-    /// signer (installation) id exactly as [`Self::group_add_member`] does.
+    /// signer (installation) id exactly as [`Self::group_add_signers`] does.
     pub fn group_remove_signers(
         &mut self,
         convo_id: &str,

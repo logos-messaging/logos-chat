@@ -71,7 +71,7 @@ const CAUSAL_HISTORY_LEN: usize = 10;
 /// history but never seen locally.
 ///
 /// This is the hook point for the future client event system (issue #97);
-/// until that lands, callers drain these via [`CausalHistoryStore::take_missing`].
+/// until that lands, callers drain these via `CausalHistoryStore::take_missing`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingMessage {
     pub conversation_id: String,

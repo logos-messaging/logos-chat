@@ -9,8 +9,7 @@ use libchat::{ParticipantId, SignerKey, SignerRef};
 /// signer so core tests can address peers by name.
 ///
 /// The name is a label, not the signer: a signer is an Ed25519 key, so the
-/// name travels as the credential and in [`display_name`] while the signer is
-/// generated.
+/// name travels as the credential while the signer is generated.
 pub struct TestIdent {
     name: String,
     signer: SignerKey,
