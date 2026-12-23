@@ -239,7 +239,7 @@ impl std::fmt::Display for AuthStatus {
 
 /// A member the auth service found valid.
 ///
-/// [`Signer::require_valid`] is the only constructor, so holding one
+/// `Signer::require_valid` is the only constructor, so holding one
 /// is proof the check passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedSigner(Signer);

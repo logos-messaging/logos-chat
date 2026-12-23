@@ -66,7 +66,7 @@ pub(crate) trait Convo<S: ExternalServices>:
     ) -> Result<ConvoOutcome, ChatError>;
 
     /// Advances any time-driven protocol work (de-mls consensus deadlines) and
-    /// reports what it observed, mirroring [`Self::handle_frame`].
+    /// reports what it observed, mirroring [`Self::handle_payload`].
     fn wakeup(&mut self, service_ctx: &mut ServiceContext<S>) -> Result<ConvoOutcome, ChatError>;
 
     /// Takes the id the delivery service learned, after `publish` returned, for the payload
