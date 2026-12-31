@@ -1,0 +1,55 @@
+name: Docs
+
+on:
+  push:
+    branches: [main, jazzz/cargo-docs]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to document
+        default: main
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Needed to deploy to GitHub Pages.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# A newer push replaces a deploy that is still waiting.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build API docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+            ref: ${{ inputs.ref }}
+      - run: rustup update stable && rustup default stable
+      # hashgraph-like-consensus's build.rs shells out to protoc via prost-build.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      # The public API: the app-facing crate and the two crates it re-exports from.
+      # rustdoc does not link, so embedded-logos-delivery needs no liblogosdelivery here.
+      - run: cargo doc --no-deps -p logos-chat -p logos-generic-chat -p libchat
+      # rustdoc writes no root page for several crates; send visitors to the app-facing one.
+      - run: echo '<meta http-equiv="refresh" content="0; url=logos_chat/index.html">' > target/doc/index.html
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/doc
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
